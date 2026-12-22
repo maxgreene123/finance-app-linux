@@ -1,6 +1,8 @@
 //! Tolerant OFX/QFX parser. Handles both SGML (OFX 1.x, unclosed tags) and
 //! XML (OFX 2.x). Only statement transactions and the ledger balance are read.
 
+use std::collections::HashMap;
+
 use chrono::NaiveDate;
 use regex::Regex;
 
@@ -30,7 +32,7 @@ pub fn parse_date(s: &str) -> Option<NaiveDate> {
 }
 
 pub fn looks_like_ofx(text: &str) -> bool {
-    let head = &text[..text.len().min(2000)].to_uppercase();
+    let head = &text[..text.floor_char_boundary(2000)].to_uppercase();
     head.contains("OFXHEADER") || head.contains("<OFX>")
 }
 
@@ -43,13 +45,14 @@ struct Partial {
     memo: Option<String>,
 }
 
-pub fn parse(text: &str) -> OfxStatement {
+/// One statement per account block. Rows outside any block form their own.
+pub fn parse(text: &str) -> Vec<OfxStatement> {
     let tag = Regex::new(r"<(/?)([A-Za-z0-9.]+)>([^<]*)").unwrap();
-    let mut st = OfxStatement::default();
+    let mut statements: Vec<OfxStatement> = Vec::new();
+    let mut org: Option<String> = None;
     let mut cur: Option<Partial> = None;
     let mut in_ledger = false;
-    let mut ledger_amt: Option<Cents> = None;
-    let mut ledger_date: Option<NaiveDate> = None;
+    let mut repeats: HashMap<String, usize> = HashMap::new();
 
     for cap in tag.captures_iter(text) {
         let closing = &cap[1] == "/";
@@ -68,8 +71,13 @@ pub fn parse(text: &str) -> OfxStatement {
                 }) = cur.take()
                 {
                     let name = name.or_else(|| memo.clone()).unwrap_or_default();
-                    let fitid = fitid.unwrap_or_else(|| format!("{date}:{amount}:{name}"));
-                    st.txns.push(OfxTxn {
+                    let fitid = fitid.unwrap_or_else(|| {
+                        let key = format!("{date}:{amount}:{name}");
+                        let n = repeats.entry(key.clone()).or_default();
+                        *n += 1;
+                        if *n == 1 { key } else { format!("{key}:{n}") }
+                    });
+                    current(&mut statements).txns.push(OfxTxn {
                         fitid,
                         date,
                         amount_cents: amount,
@@ -78,7 +86,13 @@ pub fn parse(text: &str) -> OfxStatement {
                     });
                 }
             }
-            (false, "CCSTMTRS") => st.is_credit_card = true,
+            (false, "STMTRS" | "CCSTMTRS" | "INVSTMTRS") => {
+                repeats.clear();
+                statements.push(OfxStatement {
+                    is_credit_card: name == "CCSTMTRS",
+                    ..Default::default()
+                });
+            }
             (false, "LEDGERBAL") => in_ledger = true,
             (true, "LEDGERBAL") => in_ledger = false,
             (false, field) => {
@@ -93,15 +107,20 @@ pub fn parse(text: &str) -> OfxStatement {
                         _ => {}
                     }
                 } else if in_ledger {
+                    let balance = &mut current(&mut statements).balance;
                     match field {
-                        "BALAMT" => ledger_amt = parse_money(&v),
-                        "DTASOF" => ledger_date = parse_date(&v),
+                        "BALAMT" => *balance = parse_money(&v).map(|a| (a, None)),
+                        "DTASOF" => {
+                            if let Some((_, date)) = balance {
+                                *date = parse_date(&v);
+                            }
+                        }
                         _ => {}
                     }
                 } else {
                     match field {
-                        "ORG" => st.org = Some(v),
-                        "ACCTID" => st.acct_id = Some(v),
+                        "ORG" => org = Some(v),
+                        "ACCTID" => current(&mut statements).acct_id = Some(v),
                         _ => {}
                     }
                 }
@@ -109,10 +128,18 @@ pub fn parse(text: &str) -> OfxStatement {
             _ => {}
         }
     }
-    if let Some(a) = ledger_amt {
-        st.balance = Some((a, ledger_date));
+    for st in &mut statements {
+        st.org.clone_from(&org);
     }
-    st
+    statements
+}
+
+/// The open statement, or a new one when the file has no account block yet.
+fn current(statements: &mut Vec<OfxStatement>) -> &mut OfxStatement {
+    if statements.is_empty() {
+        statements.push(OfxStatement::default());
+    }
+    statements.last_mut().unwrap()
 }
 
 fn decode(s: &str) -> String {
@@ -129,7 +156,9 @@ mod tests {
 
     #[test]
     fn parses_sgml_qfx() {
-        let st = parse(include_str!("../../tests/fixtures/sample.qfx"));
+        let sts = parse(include_str!("../../tests/fixtures/sample.qfx"));
+        assert_eq!(sts.len(), 1);
+        let st = &sts[0];
         assert_eq!(st.org.as_deref(), Some("AMEX"));
         assert_eq!(st.acct_id.as_deref(), Some("XXXXXXXXXXX1005"));
         assert!(st.is_credit_card);
@@ -160,7 +189,9 @@ mod tests {
             <TRNAMT>-12.50</TRNAMT><FITID>A1</FITID><NAME>NETFLIX.COM</NAME></STMTTRN></BANKTRANLIST>
             </STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>"#;
         assert!(looks_like_ofx(xml));
-        let st = parse(xml);
+        let sts = parse(xml);
+        assert_eq!(sts.len(), 1);
+        let st = &sts[0];
         assert_eq!(st.acct_id.as_deref(), Some("123456789"));
         assert!(!st.is_credit_card);
         assert_eq!(st.txns.len(), 1);
@@ -169,5 +200,12 @@ mod tests {
             st.txns[0].date,
             NaiveDate::from_ymd_opt(2026, 11, 1).unwrap()
         );
+    }
+    #[test]
+    fn detects_ofx_with_multibyte_char_at_the_cut() {
+        assert!(!looks_like_ofx(&("a".repeat(1999) + "é")));
+        assert!(looks_like_ofx(
+            &("<OFX>".to_string() + &"a".repeat(1994) + "é")
+        ));
     }
 }

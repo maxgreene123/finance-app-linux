@@ -1,7 +1,7 @@
 import { Theme } from "../theme.slint";
 
-// FlatField.qml.
-export component FlatField {
+// GlassField.qml: a pill; the edge turns to the accent while focused.
+export component GlassField {
     in-out property <string> text;
     in property <string> placeholder;
     in property <InputType> input-type: InputType.text;
@@ -9,33 +9,34 @@ export component FlatField {
     callback accepted(string);
     forward-focus: input;
 
-    min-height: 40px;
-    max-height: 40px;
+    min-height: 34px;
+    max-height: 34px;
     preferred-width: 220px;
     horizontal-stretch: 1;
 
     Rectangle {
-        background: Theme.background;
+        border-radius: self.height / 2;
+        background: input.has-focus ? Theme.tile-hover : Theme.tile;
         border-width: 1px;
-        border-color: input.has-focus ? Theme.muted : Theme.border;
+        border-color: input.has-focus ? Theme.accent-on-glass : Theme.tile-border;
     }
 
     Text {
-        x: 10px;
-        width: parent.width - 20px;
+        x: 14px;
+        width: parent.width - 28px;
         height: parent.height;
         visible: root.text == "";
         text: root.placeholder;
         color: Theme.muted;
         font-family: Theme.family;
-        font-size: Theme.font-size;
+        font-size: Theme.control-size;
         vertical-alignment: center;
         overflow: elide;
     }
 
     input := TextInput {
-        x: 10px;
-        width: parent.width - 20px;
+        x: 14px;
+        width: parent.width - 28px;
         height: parent.height;
         single-line: true;
         vertical-alignment: center;
@@ -43,9 +44,9 @@ export component FlatField {
         input-type: root.input-type;
         color: Theme.text;
         font-family: Theme.family;
-        font-size: Theme.font-size;
-        selection-background-color: Theme.selected;
-        selection-foreground-color: Theme.text;
+        font-size: Theme.control-size;
+        selection-background-color: Theme.accent;
+        selection-foreground-color: Theme.accent-text;
         edited => {
             root.edited(self.text);
         }

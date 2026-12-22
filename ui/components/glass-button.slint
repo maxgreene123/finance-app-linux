@@ -1,0 +1,67 @@
+import { Theme } from "../theme.slint";
+
+// GlassButton.qml: a pill. `active` fills it with the accent; `flat` hides the fill until
+// hovered; `list-row` is a full-width list row with left text.
+export component GlassButton {
+    in property <string> text;
+    in property <bool> small;
+    in property <bool> active;
+    in property <bool> flat;
+    in property <bool> list-row;
+    in property <bool> enabled: true;
+    in property <bool> bold;
+    in property <color> color: Theme.text;
+    callback clicked;
+
+    property <length> size: root.small ? 26px : 32px;
+    property <length> pad: (root.list-row || root.small) ? 12px : 14px;
+    min-height: root.size;
+    vertical-stretch: 0;
+    preferred-width: label.preferred-width + 2 * root.pad;
+    min-width: label.min-width + 2 * root.pad;
+    horizontal-stretch: root.list-row ? 1 : 0;
+    opacity: root.enabled ? 1 : 0.4;
+
+    // Centered, so it lines up beside the taller fields.
+    Rectangle {
+        y: (parent.height - root.size) / 2;
+        height: root.size;
+        border-radius: root.list-row ? Theme.row-radius : self.height / 2;
+        background: root.active ? Theme.accent : touch.pressed ? Theme.tile-pressed : touch.has-hover ? Theme.tile-hover : (root.flat || root.list-row) ? transparent : Theme.tile;
+        border-width: focus.has-focus ? 1px : 0px;
+        border-color: Theme.accent-on-glass;
+    }
+
+    label := Text {
+        x: root.pad;
+        width: parent.width - 2 * root.pad;
+        height: parent.height;
+        text: root.text;
+        color: root.active ? Theme.accent-text : root.color;
+        font-family: Theme.family;
+        font-size: Theme.control-size;
+        font-weight: root.bold ? 700 : 400;
+        horizontal-alignment: root.list-row ? left : center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    focus := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " ") {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+}

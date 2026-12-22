@@ -1,6 +1,6 @@
 slint::include_modules!();
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Display;
 use std::path::{Path, PathBuf};
@@ -8,6 +8,7 @@ use std::process::Command;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, Utc};
@@ -18,11 +19,16 @@ use crate::cloud_sync::{self, SyncFile, SyncMode};
 use crate::model::*;
 use crate::nextcloud::{self, Nextcloud, NextcloudAccount};
 use crate::simplefin::{self, Bridge};
+use crate::system_theme::{self, Rgb, SystemTheme};
 use crate::{backup, categorize, db, import, secrets, sync};
 
 const INTERVAL_HOURS: [i64; 5] = [0, 1, 6, 12, 24];
 const DEFAULT_INTERVAL: usize = 2;
 const META_INTERVAL: &str = "sync_interval_hours";
+/// Wait between automatic bank syncs, so a failing one is not retried every minute.
+const AUTO_RETRY: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+/// Wait after the last keystroke before a search runs.
+const SEARCH_DELAY: std::time::Duration = std::time::Duration::from_millis(150);
 
 struct State {
     conn: Connection,
@@ -52,6 +58,8 @@ struct State {
     login_cancel: Option<Arc<AtomicBool>>,
     /// Minutes since launch, for the periodic category sync.
     ticks: u32,
+    /// When the last automatic bank sync started.
+    auto_attempt: Option<Instant>,
 }
 
 /// Minutes between category syncs while the app is open.
@@ -66,6 +74,9 @@ struct App {
     db_path: Rc<PathBuf>,
     /// Waits a moment after an edit, so a run of edits syncs once.
     cloud_timer: Rc<slint::Timer>,
+    search_timer: Rc<slint::Timer>,
+    /// A file dialog is open.
+    choosing: Rc<Cell<bool>>,
 }
 
 /// `bind!(ui, app, on_x(args) => body, ...)`: one `app` clone per callback.
@@ -104,10 +115,13 @@ pub fn run(conn: Connection, db_path: PathBuf, data_dir: PathBuf) -> Result<()> 
             cloud_error: None,
             login_cancel: None,
             ticks: 0,
+            auto_attempt: None,
         })),
         busy: Arc::new(AtomicBool::new(false)),
         db_path: Rc::new(db_path),
         cloud_timer: Rc::new(slint::Timer::default()),
+        search_timer: Rc::new(slint::Timer::default()),
+        choosing: Rc::new(Cell::new(false)),
     };
     // Start panel (dash, accts, txns, rules, set), for screenshots.
     if let Ok(p) = std::env::var("FINANCE_START_PANEL") {
@@ -123,15 +137,15 @@ pub fn run(conn: Connection, db_path: PathBuf, data_dir: PathBuf) -> Result<()> 
     }
 
     bind!(ui, app,
-        on_navigated(_) => app.refresh_all(),
+        on_navigated(panel) => app.refresh_panel(&panel),
         on_month_prev() => app.shift_month(-1),
         on_month_next() => app.shift_month(1),
         on_txn_month_prev() => app.shift_txn_month(-1),
         on_txn_month_next() => app.shift_txn_month(1),
-        on_txn_filters_changed() => app.refresh_txns(),
+        on_txn_filters_changed() => app.refresh_txns_soon(),
         on_sync_now() => app.start_sync(),
-        on_link_bank() => app.open_bridge("Add banks on SimpleFIN Bridge, then come back and click [SYNC NOW]."),
-        on_relink(_) => app.open_bridge("Fix the connection on SimpleFIN Bridge (usually a new sign-in), then click [SYNC NOW]."),
+        on_link_bank() => app.open_bridge("Add banks on SimpleFIN Bridge, then come back and click Sync now."),
+        on_relink(_) => app.open_bridge("Fix the connection on SimpleFIN Bridge (usually a new sign-in), then click Sync now."),
         on_open_bridge() => app.open_bridge("Opened SimpleFIN Bridge in your browser."),
         on_toggle_hidden(id) => app.toggle_hidden(&id),
         on_import_file(target) => app.import_file(&target),
@@ -169,9 +183,7 @@ pub fn run(conn: Connection, db_path: PathBuf, data_dir: PathBuf) -> Result<()> 
     );
 
     // Auto sync at launch if due, then checked every minute.
-    if sync_due(&app.st.borrow().conn, ui.get_interval_index()) {
-        app.start_sync();
-    }
+    app.auto_sync();
     let timer = slint::Timer::default();
     {
         let app = app.clone();
@@ -182,11 +194,48 @@ pub fn run(conn: Connection, db_path: PathBuf, data_dir: PathBuf) -> Result<()> 
         );
     }
 
+    let _theme_timer = follow_system_theme(&ui);
+
     ui.show()?;
     app.cloud_sync();
     slint::run_event_loop()?;
+    // An edit just before closing has no sync yet.
+    app.record_edits()?;
     ui.hide()?;
     Ok(())
+}
+
+/// Applies the desktop theme now, then again within a second of a change, for
+/// as long as the returned timer lives.
+fn follow_system_theme(ui: &AppWindow) -> slint::Timer {
+    let path = system_theme::settings_path();
+    let mut current = SystemTheme::load(&path);
+    apply_theme(ui, &current);
+    let timer = slint::Timer::default();
+    let weak = ui.as_weak();
+    timer.start(
+        slint::TimerMode::Repeated,
+        std::time::Duration::from_secs(1),
+        move || {
+            let theme = SystemTheme::load(&path);
+            if theme != current
+                && let Some(ui) = weak.upgrade()
+            {
+                apply_theme(&ui, &theme);
+                current = theme;
+            }
+        },
+    );
+    timer
+}
+
+fn apply_theme(ui: &AppWindow, theme: &SystemTheme) {
+    let color = |[r, g, b]: Rgb| slint::Color::from_rgb_u8(r, g, b);
+    let global = ui.global::<Theme>();
+    global.set_glass_opacity(theme.glass_opacity as f32);
+    global.set_accent(color(theme.accent));
+    global.set_accent_text(color(theme.accent_text));
+    global.set_accent_on_glass(color(theme.accent_on_glass));
 }
 
 impl App {
@@ -202,11 +251,60 @@ impl App {
         self.st.borrow_mut().refresh_all(&self.ui());
     }
 
+    /// On opening a panel: only its ages and the bar go stale, since every change
+    /// refreshes all panels.
+    fn refresh_panel(&self, panel: &str) {
+        let ui = self.ui();
+        let mut st = self.st.borrow_mut();
+        let result = st.refresh_bar(&ui).and_then(|_| match panel {
+            "dash" => st.refresh_dashboard(&ui),
+            "accts" => st.refresh_accounts(&ui),
+            _ => Ok(()),
+        });
+        if let Err(e) = result {
+            show_error(&ui, e);
+        }
+    }
+
+    /// Shows a file dialog without blocking the window, then runs `then` with the
+    /// chosen path. One dialog at a time.
+    fn choose(
+        &self,
+        dialog: rfd::AsyncFileDialog,
+        save: bool,
+        then: impl FnOnce(&App, PathBuf) + 'static,
+    ) {
+        if self.choosing.replace(true) {
+            return;
+        }
+        let app = self.clone();
+        let _ = slint::spawn_local(async move {
+            let file = if save {
+                dialog.save_file().await
+            } else {
+                dialog.pick_file().await
+            };
+            app.choosing.set(false);
+            if let Some(file) = file {
+                then(&app, file.path().to_path_buf());
+            }
+        });
+    }
+
     fn refresh_txns(&self) {
         let ui = self.ui();
         if let Err(e) = self.st.borrow().refresh_txns(&ui) {
             show_error(&ui, e);
         }
+    }
+
+    /// Refreshes once typing pauses: a search reads every transaction.
+    fn refresh_txns_soon(&self) {
+        let app = self.clone();
+        self.search_timer
+            .start(slint::TimerMode::SingleShot, SEARCH_DELAY, move || {
+                app.refresh_txns()
+            });
     }
 
     fn shift_month(&self, n: i32) {
@@ -228,22 +326,39 @@ impl App {
 
     fn tick(&self) {
         let ui = self.ui();
-        let (due, cloud_due) = {
+        let cloud_due = {
             let mut st = self.st.borrow_mut();
             let _ = st.refresh_bar(&ui);
             st.show_cloud(&ui);
             st.ticks += 1;
-            (
-                sync_due(&st.conn, ui.get_interval_index()),
-                st.ticks.is_multiple_of(CLOUD_SYNC_MINUTES),
-            )
+            st.ticks.is_multiple_of(CLOUD_SYNC_MINUTES)
         };
         // A bank sync runs a category sync when it finishes.
-        if due && !self.syncing() {
-            self.start_sync();
-        } else if cloud_due {
+        if !self.auto_sync() && cloud_due {
             self.cloud_sync();
         }
+    }
+
+    /// Starts a bank sync if one is due and SimpleFIN is connected; true if it started.
+    /// After a failure, the next try waits `AUTO_RETRY`.
+    fn auto_sync(&self) -> bool {
+        if self.syncing() {
+            return false;
+        }
+        {
+            let mut st = self.st.borrow_mut();
+            if st.auto_attempt.is_some_and(|t| t.elapsed() < AUTO_RETRY)
+                || !sync_due(&st.conn, self.ui().get_interval_index())
+            {
+                return false;
+            }
+            st.auto_attempt = Some(Instant::now());
+        }
+        if !matches!(Bridge::from_settings(), Ok(Some(_))) {
+            return false;
+        }
+        self.start_sync();
+        true
     }
 
     /// Runs `job` on a thread with its own connection; reports on the UI thread.
@@ -257,6 +372,10 @@ impl App {
             return;
         }
         ui.set_busy(true);
+        // Shows the bar's sync label as syncing; a caller may still hold the state.
+        if let Ok(st) = self.st.try_borrow() {
+            let _ = st.refresh_bar(&ui);
+        }
         show_info(&ui, label);
         let db_path = self.db_path.to_path_buf();
         let app = self.clone();
@@ -266,7 +385,7 @@ impl App {
             let ui = app.ui();
             ui.set_busy(false);
             report(&ui, result);
-            ui.invoke_navigated(ui.get_panel());
+            app.refresh_all();
             // Category choices from other devices can be for transactions that just arrived.
             app.cloud_sync();
         });
@@ -303,30 +422,34 @@ impl App {
     }
 
     fn import_file(&self, target: &str) {
-        let ui = self.ui();
-        // Dialog before borrowing state: the timer can fire while it is open.
-        let Some(path) = rfd::FileDialog::new()
+        let dialog = rfd::AsyncFileDialog::new()
             .set_title("Import transactions")
-            .add_filter("Bank files", &["ofx", "qfx", "qbo", "csv"])
-            .pick_file()
-        else {
-            return;
-        };
-        let mut st = self.st.borrow_mut();
-        let target = (!target.is_empty()).then_some(target);
-        report(
-            &ui,
-            import::import_file(&st.conn, &path, target).map(|r| {
-                format!(
-                    "Imported {}: {} added, {} already present.",
-                    path.display(),
-                    r.added,
-                    r.skipped
-                )
-            }),
-        );
-        st.refresh_all(&ui);
-        self.schedule_cloud_sync();
+            .add_filter("Bank files", &["ofx", "qfx", "qbo", "csv"]);
+        let target = target.to_string();
+        self.choose(dialog, false, move |app, path| {
+            let ui = app.ui();
+            if app.syncing() {
+                show_error(&ui, "Wait for the sync to finish, then try again.");
+                return;
+            }
+            {
+                let mut st = app.st.borrow_mut();
+                let target = (!target.is_empty()).then_some(target.as_str());
+                report(
+                    &ui,
+                    import::import_file(&st.conn, &path, target).map(|r| {
+                        format!(
+                            "Imported {}: {} added, {} already present.",
+                            path.display(),
+                            r.added,
+                            r.skipped
+                        )
+                    }),
+                );
+                st.refresh_all(&ui);
+            }
+            app.schedule_cloud_sync();
+        });
     }
 
     fn learn_accept(&self) {
@@ -457,17 +580,19 @@ impl App {
             return;
         }
         ui.set_setup_token(s(""));
-        ui.set_sfin_connected(false);
         let weak = self.ui.clone();
         self.spawn_job("Connecting to SimpleFIN…", move |conn| {
-            let msg = sync::connect(conn, &token)?;
-            let _ = weak.upgrade_in_event_loop(|ui| {
-                ui.set_sfin_connected(true);
-                if ui.get_panel() == "welcome" {
+            let result = sync::connect(conn, &token);
+            // The key can be saved even when the first sync after it fails, and a bad
+            // token leaves the old key in place.
+            let connected = matches!(secrets::get(secrets::SIMPLEFIN_ACCESS_URL), Ok(Some(_)));
+            let _ = weak.upgrade_in_event_loop(move |ui| {
+                ui.set_sfin_connected(connected);
+                if connected && ui.get_panel() == "welcome" {
                     ui.set_panel(s("dash"));
                 }
             });
-            Ok(msg)
+            result
         });
     }
 
@@ -477,7 +602,7 @@ impl App {
             ui.set_confirm_disconnect(true);
             show_info(
                 &ui,
-                "Click [CONFIRM DISCONNECT] to remove the SimpleFIN access key. Your saved data stays.",
+                "Click Confirm disconnect to remove the SimpleFIN access key. Your saved data stays.",
             );
             return;
         }
@@ -512,52 +637,49 @@ impl App {
             Local::now().format("%Y-%m-%d"),
             backup::EXTENSION
         );
-        let Some(path) = rfd::FileDialog::new()
+        let dialog = rfd::AsyncFileDialog::new()
             .set_title("Export backup")
             .set_file_name(&name)
-            .add_filter("Finance backup", &[backup::EXTENSION])
-            .save_file()
-        else {
-            return;
-        };
-        let st = self.st.borrow();
-        let result = backup::export(
-            &st.conn,
-            &st.data_dir,
-            &path,
-            &pass,
-            ui.get_include_connection(),
-        );
-        report(
-            &ui,
-            result.map(|summary| {
-                format!(
-                    "Exported {} to {}. Keep the file and passphrase private: together they unlock your bank data.",
-                    summary.describe(),
-                    path.display()
-                )
-            }),
-        );
+            .add_filter("Finance backup", &[backup::EXTENSION]);
+        self.choose(dialog, true, move |app, path| {
+            let ui = app.ui();
+            let st = app.st.borrow();
+            let result = backup::export(
+                &st.conn,
+                &st.data_dir,
+                &path,
+                &pass,
+                ui.get_include_connection(),
+            );
+            report(
+                &ui,
+                result.map(|summary| {
+                    format!(
+                        "Exported {} to {}. Keep the file and passphrase private: together they unlock your bank data.",
+                        summary.describe(),
+                        path.display()
+                    )
+                }),
+            );
+        });
     }
 
     fn import_backup(&self) {
-        let ui = self.ui();
-        let Some(path) = rfd::FileDialog::new()
+        let dialog = rfd::AsyncFileDialog::new()
             .set_title("Import backup")
-            .add_filter("Finance backup", &[backup::EXTENSION])
-            .pick_file()
-        else {
-            return;
-        };
-        let name = path
-            .file_name()
-            .map_or_default(|n| n.to_string_lossy().to_string());
-        self.st.borrow_mut().pending_import = Some(path);
-        ui.set_import_pending(s(name));
-        show_info(
-            &ui,
-            "Enter the backup's passphrase above, then click [CONFIRM IMPORT].",
-        );
+            .add_filter("Finance backup", &[backup::EXTENSION]);
+        self.choose(dialog, false, |app, path| {
+            let ui = app.ui();
+            let name = path
+                .file_name()
+                .map_or_default(|n| n.to_string_lossy().to_string());
+            app.st.borrow_mut().pending_import = Some(path);
+            ui.set_import_pending(s(name));
+            show_info(
+                &ui,
+                "Enter the backup's passphrase above, then click Confirm import.",
+            );
+        });
     }
 
     fn cancel_import(&self) {
@@ -587,6 +709,13 @@ impl App {
                         st.cloud_error = Some(format!("{e:#}"));
                     }
                     st.pending_import = None;
+                    // These point into the replaced database.
+                    st.learn = None;
+                    st.picker_txn = None;
+                    ui.set_learn_visible(false);
+                    ui.set_account_filter(0);
+                    ui.set_category_filter(0);
+                    st.load_settings(&ui);
                     ui.set_import_pending(s(""));
                     ui.set_backup_passphrase(s(""));
                     if ui.get_panel() == "welcome" {
@@ -607,7 +736,7 @@ impl App {
         if let Ok(v) = secrets::get(secrets::SIMPLEFIN_ACCESS_URL) {
             ui.set_sfin_connected(v.is_some());
         }
-        ui.invoke_navigated(ui.get_panel());
+        self.refresh_all();
         self.schedule_cloud_sync();
     }
 
@@ -617,7 +746,7 @@ impl App {
             ui.set_confirm_reset(true);
             show_info(
                 &ui,
-                "This deletes all data on this computer. Click [YES, DELETE ALL DATA] to continue.",
+                "This deletes all data on this computer. Click Yes, delete all data to continue.",
             );
             return;
         }
@@ -633,10 +762,11 @@ impl App {
         let result = (|| -> Result<()> {
             // Close the database before deleting it.
             st.conn = db::open_in_memory()?;
-            db::wipe_files(&st.data_dir, true)?;
-            secrets::delete(secrets::SIMPLEFIN_ACCESS_URL)?;
+            let wiped = db::wipe_files(&st.data_dir, true)
+                .and_then(|_| secrets::delete(secrets::SIMPLEFIN_ACCESS_URL));
+            // Reopen even after a failure, or edits would go to the in-memory database.
             st.conn = db::open(&self.db_path)?;
-            Ok(())
+            wiped
         })();
         let this_month = first_of_month(Local::now().date_naive());
         st.month = this_month;
@@ -675,18 +805,14 @@ impl App {
     }
 
     fn export_csv(&self) {
-        let ui = self.ui();
-        let Some(path) = rfd::FileDialog::new()
-            .set_file_name("transactions.csv")
-            .save_file()
-        else {
-            return;
-        };
-        let result = export_csv(&self.st.borrow().conn, &path);
-        report(
-            &ui,
-            result.map(|n| format!("Exported {n} transactions to {}.", path.display())),
-        );
+        let dialog = rfd::AsyncFileDialog::new().set_file_name("transactions.csv");
+        self.choose(dialog, true, |app, path| {
+            let result = export_csv(&app.st.borrow().conn, &path);
+            report(
+                &app.ui(),
+                result.map(|n| format!("Exported {n} transactions to {}.", path.display())),
+            );
+        });
     }
 
     // Category picker
@@ -764,6 +890,10 @@ impl App {
     /// Enter in the search box: the first match, else a new category.
     fn picker_accept(&self) {
         let ui = self.ui();
+        // Without a search the first row is "Uncategorized" or the default icon.
+        if ui.get_picker_query().trim().is_empty() {
+            return;
+        }
         match ui.get_picker_rows().iter().find(|r| !r.header) {
             Some(row) => self.picker_choose(row.index),
             None if ui.get_picker_can_create() => self.picker_create(),
@@ -806,10 +936,18 @@ impl App {
         );
     }
 
+    fn record_edits(&self) -> Result<()> {
+        let mut st = self.st.borrow_mut();
+        let st = &mut *st;
+        cloud_sync::record_edits(&st.conn, &mut st.cloud, &st.data_dir)
+    }
+
     /// Shares category edits with the other devices: reads their files, merges
     /// on the UI thread, then uploads this PC's file. Does nothing when sync is off.
     fn cloud_sync(&self) {
         let ui = self.ui();
+        // First, so edits made offline or signed out keep their own time.
+        let recorded = self.record_edits();
         let (client, device, two_way) = {
             let mut st = self.st.borrow_mut();
             let Some(account) = st.cloud.nextcloud.clone() else {
@@ -819,7 +957,7 @@ impl App {
                 st.cloud_again = true;
                 return;
             }
-            match nextcloud_client(account) {
+            match recorded.and_then(|()| nextcloud_client(account)) {
                 Ok(client) => {
                     st.cloud_busy = true;
                     st.show_cloud(&ui);
@@ -872,7 +1010,9 @@ impl App {
                 )
             })
             .collect();
-        let (file, changed) = cloud_sync::sync_with(&st.conn, &mut st.cloud, remote)?;
+        let (file, changed) = cloud_sync::sync_with(&st.conn, &mut st.cloud, remote, |config| {
+            config.save(&st.data_dir)
+        })?;
         st.cloud.save(&st.data_dir)?;
         if changed {
             st.refresh_all(&ui);
@@ -1091,6 +1231,16 @@ impl State {
     }
 
     fn try_refresh_all(&mut self, ui: &AppWindow) -> Result<()> {
+        // The combos hold list positions, which move when a category is added or renamed.
+        let id_at = |index: i32, skip: usize| {
+            (index as usize)
+                .checked_sub(skip)
+                .and_then(|i| self.categories.get(i))
+                .map(|c| c.id)
+        };
+        let rule_category = id_at(ui.get_rule_category(), 0);
+        let category_pick = id_at(ui.get_category_pick(), 0);
+        let category_filter = id_at(ui.get_category_filter(), 2);
         self.categories = db::categories(&self.conn)?;
         self.icons = cloud_sync::category_icons(&self.conn)?;
         self.category_labels = self
@@ -1120,6 +1270,15 @@ impl State {
                 .map(|c| self.category_label(&c.name))
                 .collect(),
         ));
+        let index_of = |id: Option<i64>| {
+            id.and_then(|id| self.categories.iter().position(|c| c.id == id))
+                .map(|i| i as i32)
+        };
+        ui.set_rule_category(index_of(rule_category).unwrap_or(0));
+        ui.set_category_pick(index_of(category_pick).unwrap_or(0));
+        if ui.get_category_filter() >= 2 {
+            ui.set_category_filter(index_of(category_filter).map_or(0, |i| i + 2));
+        }
         self.refresh_bar(ui)?;
         self.refresh_dashboard(ui)?;
         self.refresh_accounts(ui)?;
@@ -1251,7 +1410,7 @@ impl State {
                 rows.push(AccountRow {
                     is_header: true,
                     item_id: s(a.item_id.as_deref().unwrap_or_default()),
-                    label: s(a.institution.to_uppercase()),
+                    label: s(&a.institution),
                     detail: s(detail),
                     status: s(status),
                     ..Default::default()
@@ -1277,7 +1436,7 @@ impl State {
                 rows.push(AccountRow {
                     is_header: true,
                     item_id: s(&i.item_id),
-                    label: s(i.institution_name.to_uppercase()),
+                    label: s(&i.institution_name),
                     detail: s(i.error.as_deref().unwrap_or("waiting for first sync")),
                     status: s(&i.status),
                     ..Default::default()
@@ -1285,6 +1444,11 @@ impl State {
             }
         }
         ui.set_account_rows(model(rows));
+        let filtered = self
+            .filter_accounts
+            .get(ui.get_account_filter() as usize)
+            .cloned()
+            .flatten();
         self.filter_accounts = std::iter::once(None)
             .chain(accounts.iter().map(|a| Some(a.id.clone())))
             .collect();
@@ -1292,9 +1456,14 @@ impl State {
             std::iter::once("All accounts".to_string())
                 .chain(accounts.iter().map(institution_and_account)),
         ));
-        if ui.get_account_filter() as usize >= self.filter_accounts.len() {
-            ui.set_account_filter(0);
-        }
+        let index = filtered
+            .and_then(|id| {
+                self.filter_accounts
+                    .iter()
+                    .position(|a| a.as_ref() == Some(&id))
+            })
+            .unwrap_or(0);
+        ui.set_account_filter(index as i32);
         Ok(())
     }
 
@@ -1321,7 +1490,23 @@ impl State {
         };
         let rows = db::list_txns(&self.conn, &filter)?;
         let (mut income, mut spending) = (0, 0);
-        for t in rows.iter().map(|r| &r.txn).filter(|t| !t.is_transfer) {
+        // As on the dashboard: a manual or rule category overrides the transfer flag, and
+        // the Transfers category never counts.
+        let transfer_category = |id: Option<i64>| {
+            self.categories
+                .iter()
+                .any(|c| Some(c.id) == id && c.kind == CategoryKind::Transfer)
+        };
+        let counted = |t: &&Txn| {
+            !transfer_category(t.category_id)
+                && (!t.is_transfer
+                    || (t.category_id.is_some()
+                        && matches!(
+                            t.category_source,
+                            CategorySource::User | CategorySource::Rule
+                        )))
+        };
+        for t in rows.iter().map(|r| &r.txn).filter(counted) {
             if t.amount_cents > 0 {
                 income += t.amount_cents;
             } else {
@@ -1578,7 +1763,7 @@ impl State {
         if let Some(c) = &cat {
             let pattern = categorize::learn_pattern(&t);
             if !pattern.is_empty() {
-                ui.set_learn_text(s(format!("[ALWAYS: \"{pattern}\" → {}]", c.name)));
+                ui.set_learn_text(s(format!("Always: \"{pattern}\" → {}", c.name)));
                 ui.set_learn_visible(true);
                 self.learn = Some((pattern, c.id));
             }

@@ -1,7 +1,44 @@
 import { Theme } from "theme.slint";
-import { FlatButton } from "components/flat-button.slint";
+// Bar.qml's BarButton: bracketed bold text on a 25px strip.
+component BarButton {
+    in property <string> text;
+    in property <bool> active;
+    in property <color> color: Theme.text;
+    callback clicked;
 
-// Bar.qml: bracketed buttons on a 25px strip.
+    min-height: Theme.bar-height;
+    max-height: Theme.bar-height;
+    preferred-width: label.preferred-width + 6px;
+    min-width: label.min-width + 6px;
+    horizontal-stretch: 0;
+
+    Rectangle {
+        background: (touch.pressed || root.active) ? Theme.selected : touch.has-hover ? Theme.surface : transparent;
+    }
+
+    label := Text {
+        x: 3px;
+        width: parent.width - 6px;
+        height: parent.height;
+        text: root.text;
+        color: root.color;
+        font-family: Theme.family;
+        font-size: Theme.title-size;
+        font-weight: 700;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// Bar.qml: the sides sit on the window's glass; the middle is a shade lighter.
 export component TopBar {
     in property <string> panel;
     in property <string> net-label;
@@ -12,51 +49,42 @@ export component TopBar {
     callback sync-now();
 
     height: Theme.bar-height;
-    Rectangle {
-        background: Theme.background;
-    }
     HorizontalLayout {
-        FlatButton {
-            compact: true;
+        BarButton {
             text: "[DASHBOARD]";
             active: root.panel == "dash";
             clicked => { root.navigate("dash"); }
         }
-        FlatButton {
-            compact: true;
+        BarButton {
             text: "[ACCOUNTS]";
             active: root.panel == "accts";
             clicked => { root.navigate("accts"); }
         }
-        FlatButton {
-            compact: true;
+        BarButton {
             text: "[TRANSACTIONS]";
             active: root.panel == "txns";
             clicked => { root.navigate("txns"); }
         }
-        FlatButton {
-            compact: true;
+        BarButton {
             text: "[RULES]";
             active: root.panel == "rules";
             clicked => { root.navigate("rules"); }
         }
         Rectangle {
             horizontal-stretch: 1;
+            background: Theme.surface;
         }
-        FlatButton {
-            compact: true;
+        BarButton {
             text: "[NET WORTH: " + root.net-label + "]";
             color: root.net-negative ? Theme.error : Theme.text;
             clicked => { root.navigate("accts"); }
         }
-        FlatButton {
-            compact: true;
+        BarButton {
             text: "[" + root.sync-label + "]";
             color: root.sync-warning ? Theme.warning : Theme.text;
             clicked => { root.sync-now(); }
         }
-        FlatButton {
-            compact: true;
+        BarButton {
             text: "[SETTINGS]";
             active: root.panel == "set";
             clicked => { root.navigate("set"); }

@@ -1,16 +1,42 @@
-// From hyprland-dotfiles quickshell/config/Theme.qml.
+// From hyprland-dotfiles quickshell/config/Theme.qml. Rust sets the `in` values from
+// hyprland-settings' settings.json (src/system_theme.rs); the defaults are the shell's.
 export global Theme {
-    out property <color> background: #181818;
-    out property <color> surface: #282828;
-    out property <color> selected: #383838;
+    // Alpha of the window fill; Hyprland blurs what is behind it. 1 is opaque.
+    in property <float> glass-opacity: 0.45;
+    in property <color> accent: #7cafc2;
+    // Text on an accent fill.
+    in property <color> accent-text: #181818;
+    // The accent drawn straight on the glass: bars, focus edges.
+    in property <color> accent-on-glass: #7cafc2;
+
+    out property <color> solid: #181818;
+    out property <color> background: solid.with-alpha(glass-opacity);
+    // Light tints over a fill.
+    out property <color> surface: rgba(255, 255, 255, 0.07);
+    out property <color> selected: rgba(255, 255, 255, 0.14);
+    out property <color> glass-border: rgba(255, 255, 255, 0.16);
     out property <color> border: #585858;
     out property <color> text: #f8f8f8;
     out property <color> muted: #b8b8b8;
     out property <color> warning: #dc9656;
     out property <color> error: #ab4642;
     out property <color> success: #a1b56c;
+    out property <color> tile: rgba(255, 255, 255, 0.08);
+    out property <color> tile-hover: rgba(255, 255, 255, 0.13);
+    out property <color> tile-pressed: rgba(255, 255, 255, 0.19);
+    out property <color> tile-border: rgba(255, 255, 255, 0.1);
+    // Fill of dialogs and menus, which cover content instead of the desktop.
+    out property <color> raised: #202020;
+    out property <color> scrim: rgba(0, 0, 0, 0.45);
+    out property <length> tile-radius: 16px;
+    out property <length> panel-radius: 20px;
+    out property <length> row-radius: 12px;
     out property <string> family: "JetBrainsMono Nerd Font";
     out property <length> font-size: 14px;
-    out property <length> small-size: 12px;
+    // Buttons and fields.
+    out property <length> control-size: 12px;
+    // Tile titles and the bar.
+    out property <length> title-size: 13px;
+    out property <length> small-size: 11px;
     out property <length> bar-height: 25px;
 }

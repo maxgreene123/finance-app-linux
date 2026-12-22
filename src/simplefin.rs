@@ -170,6 +170,8 @@ pub fn claim(setup_token: &str) -> Result<String> {
         .post(url)
         .header(reqwest::header::CONTENT_LENGTH, "0")
         .send()
+        // The claim URL is the setup token; keep it out of the message.
+        .map_err(reqwest::Error::without_url)
         .context("contacting SimpleFIN Bridge")?;
     match resp.status().as_u16() {
         200..=299 => {}

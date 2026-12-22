@@ -1,10 +1,11 @@
 import { ListView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { RuleRow } from "../types.slint";
-import { Label, SectionHeader } from "../components/label.slint";
-import { FlatButton } from "../components/flat-button.slint";
-import { FlatField } from "../components/flat-field.slint";
-import { FlatCombo } from "../components/flat-combo.slint";
+import { Label, TileTitle, SectionHeader } from "../components/label.slint";
+import { GlassButton } from "../components/glass-button.slint";
+import { GlassCombo } from "../components/glass-combo.slint";
+import { GlassField } from "../components/glass-field.slint";
+import { GlassTile } from "../components/glass-tile.slint";
 
 export component RulesPanel {
     in property <[RuleRow]> rules;
@@ -22,105 +23,125 @@ export component RulesPanel {
     callback pick-icon();
 
     VerticalLayout {
-        spacing: 8px;
-        SectionHeader { text: "ADD RULE"; }
-        HorizontalLayout {
-            spacing: 8px;
-            FlatField {
-                placeholder: "Description contains… (e.g. TRADER JOES)";
-                text <=> root.pattern;
-                accepted => { root.add-rule(); }
-            }
-            Label {
-                text: "→";
-                color: Theme.muted;
-            }
-            FlatCombo {
-                width: 220px;
-                model: root.category-names;
-                current-index <=> root.rule-category;
-            }
-            FlatButton {
-                text: "[ADD]";
-                clicked => { root.add-rule(); }
-            }
-        }
-
-        HorizontalLayout {
-            padding-top: 8px;
-            SectionHeader {
-                text: "RULES · " + root.rules.length + " · user rules run before built-in merchant rules";
-                horizontal-stretch: 1;
-            }
-            FlatButton {
-                compact: true;
-                text: "[RE-APPLY ALL]";
-                clicked => { root.reapply(); }
-            }
-        }
-        Rectangle {
-            height: 1px;
-            background: Theme.border;
-        }
-        if root.rules.length == 0: Label {
-            text: "No rules yet. Change a category in [TRANSACTIONS] and choose [ALWAYS] to learn one.";
-            color: Theme.muted;
-            wrap: word-wrap;
-        }
-        ListView {
-            vertical-stretch: 1;
-            for r in root.rules: HorizontalLayout {
-                spacing: 12px;
-                height: 32px;
-                Label {
-                    text: r.description;
-                    horizontal-stretch: 1;
+        spacing: 10px;
+        GlassTile {
+            TileTitle { text: "Add rule"; }
+            HorizontalLayout {
+                spacing: 8px;
+                GlassField {
+                    placeholder: "Description contains… (e.g. TRADER JOES)";
+                    text <=> root.pattern;
+                    accepted => { root.add-rule(); }
                 }
                 Label {
-                    text: "→ " + r.category;
-                    width: 220px;
+                    text: "→";
                     color: Theme.muted;
                 }
-                FlatButton {
-                    compact: true;
-                    text: "[×]";
-                    clicked => { root.delete-rule(r.id); }
+                GlassCombo {
+                    width: 220px;
+                    model: root.category-names;
+                    current-index <=> root.rule-category;
+                }
+                GlassButton {
+                    active: true;
+                    text: "Add rule";
+                    clicked => { root.add-rule(); }
                 }
             }
         }
 
-        SectionHeader { text: "CATEGORIES"; }
-        HorizontalLayout {
-            spacing: 8px;
-            FlatField {
-                placeholder: "Category name";
-                text <=> root.category-name;
+        GlassTile {
+            vertical-stretch: 1;
+            HorizontalLayout {
+                spacing: 10px;
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 1px;
+                    TileTitle { text: "Rules"; }
+                    SectionHeader {
+                        text: root.rules.length + (root.rules.length == 1 ? " rule" : " rules") + " · your rules run before the built-in merchant rules";
+                    }
+                }
+                GlassButton {
+                    text: "Re-apply all";
+                    clicked => { root.reapply(); }
+                }
             }
-            FlatCombo {
-                width: 140px;
-                model: ["expense", "income", "transfer"];
-                current-index <=> root.category-kind;
+            if root.rules.length == 0: Label {
+                text: "No rules yet. Change a category in Transactions and choose Always to learn one.";
+                color: Theme.muted;
+                font-size: Theme.control-size;
+                wrap: word-wrap;
             }
-            FlatButton {
-                text: "[ADD]";
-                clicked => { root.add-category(); }
+            ListView {
+                vertical-stretch: 1;
+                for r in root.rules: HorizontalLayout {
+                    padding-right: 12px;
+                    spacing: 12px;
+                    height: 32px;
+                    Label {
+                        text: r.description;
+                        font-size: Theme.control-size;
+                        horizontal-stretch: 1;
+                    }
+                    Label {
+                        text: "→ " + r.category;
+                        width: 220px;
+                        color: Theme.muted;
+                        font-size: Theme.control-size;
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        GlassButton {
+                            small: true;
+                            flat: true;
+                            text: "×";
+                            clicked => { root.delete-rule(r.id); }
+                        }
+                    }
+                }
             }
-            Rectangle { horizontal-stretch: 1; }
         }
-        HorizontalLayout {
-            spacing: 8px;
-            FlatCombo {
-                width: 220px;
-                model: root.category-names;
-                current-index <=> root.category-pick;
+
+        GlassTile {
+            VerticalLayout {
+                spacing: 1px;
+                TileTitle { text: "Categories"; }
+                SectionHeader { text: "To rename one, type the new name, pick the category, and choose Rename"; }
             }
-            FlatButton {
-                text: "[CHOOSE ICON]";
-                clicked => { root.pick-icon(); }
+            HorizontalLayout {
+                spacing: 8px;
+                GlassField {
+                    placeholder: "Category name";
+                    text <=> root.category-name;
+                }
+                GlassCombo {
+                    width: 140px;
+                    model: ["expense", "income", "transfer"];
+                    current-index <=> root.category-kind;
+                }
+                GlassButton {
+                    active: true;
+                    text: "Add category";
+                    clicked => { root.add-category(); }
+                }
             }
-            FlatButton {
-                text: "[RENAME TO NAME]";
-                clicked => { root.rename-category(); }
+            HorizontalLayout {
+                spacing: 8px;
+                GlassCombo {
+                    width: 220px;
+                    model: root.category-names;
+                    current-index <=> root.category-pick;
+                }
+                GlassButton {
+                    text: "Choose icon";
+                    clicked => { root.pick-icon(); }
+                }
+                GlassButton {
+                    text: "Rename";
+                    clicked => { root.rename-category(); }
+                }
+                Rectangle { horizontal-stretch: 1; }
             }
         }
     }

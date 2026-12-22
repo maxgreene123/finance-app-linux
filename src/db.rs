@@ -3,9 +3,9 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use chrono::NaiveDate;
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
 use crate::model::*;
 
@@ -211,11 +211,15 @@ pub fn add_category(conn: &Connection, name: &str, kind: CategoryKind) -> Result
     Ok(conn.last_insert_rowid())
 }
 
+/// Refuses built-in categories: the built-in rules find them by name.
 pub fn rename_category(conn: &Connection, id: i64, name: &str) -> Result<()> {
-    let tx = conn.unchecked_transaction()?;
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     let old: String = tx.query_row("SELECT name FROM categories WHERE id = ?1", [id], |r| {
         r.get(0)
     })?;
+    if DEFAULT_CATEGORIES.iter().any(|(n, _)| *n == old) {
+        bail!("\"{old}\" is a built-in category and can't be renamed. Add a new category instead.");
+    }
     let name = name.trim();
     tx.execute(
         "UPDATE categories SET name = ?1 WHERE id = ?2",
@@ -236,12 +240,12 @@ pub fn upsert_item(
     institution_id: Option<&str>,
     name: &str,
 ) -> Result<()> {
-    conn.execute(
+    conn.prepare_cached(
         "INSERT INTO items (item_id, institution_id, institution_name) VALUES (?1, ?2, ?3)
          ON CONFLICT(item_id) DO UPDATE SET institution_id = excluded.institution_id,
                                             institution_name = excluded.institution_name",
-        params![item_id, institution_id, name],
-    )?;
+    )?
+    .execute(params![item_id, institution_id, name])?;
     Ok(())
 }
 
@@ -262,7 +266,7 @@ pub fn items(conn: &Connection) -> Result<Vec<Item>> {
 }
 
 pub fn upsert_account(conn: &Connection, a: &Account) -> Result<()> {
-    conn.execute(
+    conn.prepare_cached(
         "INSERT INTO accounts (id, item_id, institution, name, mask, type, balance_cents,
                                available_cents, currency, hidden, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
@@ -270,11 +274,11 @@ pub fn upsert_account(conn: &Connection, a: &Account) -> Result<()> {
              name = excluded.name, mask = excluded.mask, type = excluded.type,
              balance_cents = excluded.balance_cents, available_cents = excluded.available_cents,
              currency = excluded.currency, updated_at = excluded.updated_at",
-        params![
-            a.id, a.item_id, a.institution, a.name, a.mask, a.kind, a.balance_cents,
-            a.available_cents, a.currency, a.hidden, a.updated_at
-        ],
-    )?;
+    )?
+    .execute(params![
+        a.id, a.item_id, a.institution, a.name, a.mask, a.kind, a.balance_cents,
+        a.available_cents, a.currency, a.hidden, a.updated_at
+    ])?;
     Ok(())
 }
 
@@ -329,11 +333,11 @@ pub fn snapshot_balance(
     date: NaiveDate,
     balance: Cents,
 ) -> Result<()> {
-    conn.execute(
+    conn.prepare_cached(
         "INSERT INTO balance_history (account_id, date, balance_cents) VALUES (?1, ?2, ?3)
          ON CONFLICT(account_id, date) DO UPDATE SET balance_cents = excluded.balance_cents",
-        params![account_id, date.to_string(), balance],
-    )?;
+    )?
+    .execute(params![account_id, date.to_string(), balance])?;
     Ok(())
 }
 
@@ -371,43 +375,43 @@ fn txn_from_row(r: &Row) -> rusqlite::Result<Txn> {
 
 /// Inserts or updates from a data source; an update keeps category and notes.
 pub fn upsert_txn(conn: &Connection, t: &Txn) -> Result<()> {
-    conn.execute(
+    conn.prepare_cached(
         "INSERT INTO transactions (id, account_id, date, name, merchant_name, amount_cents, pending,
                                    category_id, category_source, is_transfer, notes, source)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
          ON CONFLICT(id) DO UPDATE SET account_id = excluded.account_id, date = excluded.date,
              name = excluded.name, merchant_name = excluded.merchant_name,
              amount_cents = excluded.amount_cents, pending = excluded.pending",
-        params![
-            t.id,
-            t.account_id,
-            t.date.to_string(),
-            t.name,
-            t.merchant_name,
-            t.amount_cents,
-            t.pending,
-            t.category_id,
-            t.category_source.as_str(),
-            t.is_transfer,
-            t.notes,
-            t.source
-        ],
-    )?;
+    )?
+    .execute(params![
+        t.id,
+        t.account_id,
+        t.date.to_string(),
+        t.name,
+        t.merchant_name,
+        t.amount_cents,
+        t.pending,
+        t.category_id,
+        t.category_source.as_str(),
+        t.is_transfer,
+        t.notes,
+        t.source
+    ])?;
     Ok(())
 }
 
 pub fn txn(conn: &Connection, id: &str) -> Result<Option<Txn>> {
     Ok(conn
-        .query_row(
-            &format!("SELECT {TXN_COLS} FROM transactions t WHERE t.id = ?1"),
-            [id],
-            txn_from_row,
-        )
+        .prepare_cached(&format!(
+            "SELECT {TXN_COLS} FROM transactions t WHERE t.id = ?1"
+        ))?
+        .query_row([id], txn_from_row)
         .optional()?)
 }
 
 pub fn delete_txn(conn: &Connection, id: &str) -> Result<()> {
-    conn.execute("DELETE FROM transactions WHERE id = ?1", [id])?;
+    conn.prepare_cached("DELETE FROM transactions WHERE id = ?1")?
+        .execute([id])?;
     Ok(())
 }
 
@@ -441,18 +445,16 @@ pub fn set_txn_category(
     category_id: Option<i64>,
     source: CategorySource,
 ) -> Result<()> {
-    conn.execute(
+    conn.prepare_cached(
         "UPDATE transactions SET category_id = ?2, category_source = ?3 WHERE id = ?1",
-        params![id, category_id, source.as_str()],
-    )?;
+    )?
+    .execute(params![id, category_id, source.as_str()])?;
     Ok(())
 }
 
 pub fn set_txn_transfer(conn: &Connection, id: &str, is_transfer: bool) -> Result<()> {
-    conn.execute(
-        "UPDATE transactions SET is_transfer = ?2 WHERE id = ?1",
-        params![id, is_transfer],
-    )?;
+    conn.prepare_cached("UPDATE transactions SET is_transfer = ?2 WHERE id = ?1")?
+        .execute(params![id, is_transfer])?;
     Ok(())
 }
 
@@ -504,10 +506,16 @@ pub fn list_txns(conn: &Connection, f: &TxnFilter) -> Result<Vec<TxnListRow>> {
         None => {}
     }
     if let Some(q) = f.search.as_ref().filter(|q| !q.trim().is_empty()) {
-        args.push(Box::new(format!("%{}%", q.trim())));
+        // `_` and `%` in a search are text, not wildcards.
+        let literal = q
+            .trim()
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        args.push(Box::new(format!("%{literal}%")));
         let n = args.len();
         sql += &format!(
-            " AND (t.name LIKE ?{n} OR t.merchant_name LIKE ?{n} OR c.name LIKE ?{n} OR t.notes LIKE ?{n})"
+            " AND (t.name LIKE ?{n} ESCAPE '\\' OR t.merchant_name LIKE ?{n} ESCAPE '\\' OR c.name LIKE ?{n} ESCAPE '\\' OR t.notes LIKE ?{n} ESCAPE '\\')"
         );
     }
     sql += " ORDER BY t.date DESC, t.pending DESC, t.id";
@@ -541,7 +549,8 @@ pub struct CategoryTotal {
 }
 
 /// Spending per expense category, dates inclusive. Refunds net out; uncategorized
-/// outflows are their own row. Skips transfers, income, and hidden accounts.
+/// outflows are their own row. Skips income, hidden accounts, and transfers the
+/// user has not put in a category by hand or by rule.
 pub fn spending_by_category(
     conn: &Connection,
     from: NaiveDate,
@@ -553,7 +562,8 @@ pub fn spending_by_category(
          FROM transactions t
          JOIN accounts a ON a.id = t.account_id
          LEFT JOIN categories c ON c.id = t.category_id
-         WHERE a.hidden = 0 AND t.is_transfer = 0 AND t.date BETWEEN ?1 AND ?2
+         WHERE a.hidden = 0 AND (t.is_transfer = 0 OR (t.category_source IN ('user', 'rule') AND t.category_id IS NOT NULL))
+           AND t.date BETWEEN ?1 AND ?2
            AND ((c.kind = 'expense') OR (t.category_id IS NULL AND t.amount_cents < 0))
          GROUP BY t.category_id
          HAVING spent > 0
@@ -575,22 +585,27 @@ pub struct Cashflow {
     pub spending: Cents,
 }
 
+/// Income and net spending, counting the same rows as `spending_by_category`.
+/// A category with more refunds than purchases lowers spending.
 pub fn cashflow(conn: &Connection, from: NaiveDate, to: NaiveDate) -> Result<Cashflow> {
-    let spending: Cents = spending_by_category(conn, from, to)?
-        .iter()
-        .map(|c| c.spent_cents)
-        .sum();
-    let income: Cents = conn.query_row(
-        "SELECT COALESCE(SUM(t.amount_cents), 0)
+    Ok(conn.query_row(
+        "SELECT COALESCE(SUM(t.amount_cents) FILTER (
+                    WHERE c.kind = 'income' OR (t.category_id IS NULL AND t.amount_cents > 0)), 0),
+                COALESCE(-SUM(t.amount_cents) FILTER (
+                    WHERE c.kind = 'expense' OR (t.category_id IS NULL AND t.amount_cents < 0)), 0)
          FROM transactions t
          JOIN accounts a ON a.id = t.account_id
          LEFT JOIN categories c ON c.id = t.category_id
-         WHERE a.hidden = 0 AND t.is_transfer = 0 AND t.date BETWEEN ?1 AND ?2
-           AND ((c.kind = 'income') OR (t.category_id IS NULL AND t.amount_cents > 0))",
+         WHERE a.hidden = 0 AND (t.is_transfer = 0 OR (t.category_source IN ('user', 'rule') AND t.category_id IS NOT NULL))
+           AND t.date BETWEEN ?1 AND ?2",
         params![from.to_string(), to.to_string()],
-        |r| r.get(0),
-    )?;
-    Ok(Cashflow { income, spending })
+        |r| {
+            Ok(Cashflow {
+                income: r.get(0)?,
+                spending: r.get(1)?,
+            })
+        },
+    )?)
 }
 
 pub fn rules(conn: &Connection) -> Result<Vec<Rule>> {
@@ -764,6 +779,65 @@ mod tests {
             }
         );
         assert_eq!(net_worth(&conn).unwrap(), 1000);
+
+        // A category set by hand or by rule beats a transfer flag, except Transfers itself.
+        let flagged = [
+            ("f1", -100, groceries, CategorySource::User),
+            ("f2", -20, groceries, CategorySource::Rule),
+            ("f3", 3, income, CategorySource::User),
+            ("f4", -5000, groceries, CategorySource::Default),
+            ("f5", -5000, transfers, CategorySource::User),
+            ("f6", -5000, None, CategorySource::None),
+            // "Uncategorized" picked by hand is not a category.
+            ("f7", -5000, None, CategorySource::User),
+        ];
+        for (id, amt, cat, source) in flagged {
+            let mut t = sample_txn(id, "a1", "2026-11-05", "X", amt);
+            t.category_id = cat;
+            t.category_source = source;
+            t.is_transfer = true;
+            upsert_txn(&conn, &t).unwrap();
+        }
+        let spend = spending_by_category(&conn, from, to).unwrap();
+        assert_eq!(spend.len(), 2);
+        assert_eq!(spend[0].spent_cents, 4120);
+        assert_eq!(
+            cashflow(&conn, from, to).unwrap(),
+            Cashflow {
+                income: 300003,
+                spending: 4820
+            }
+        );
+    }
+
+    #[test]
+    fn cashflow_nets_refund_only_category() {
+        let conn = open_in_memory().unwrap();
+        upsert_account(&conn, &sample_account("a1", "depository", 0)).unwrap();
+        for (id, category, amt) in [("t1", "Groceries", -30000), ("t2", "Shopping", 20000)] {
+            let mut t = sample_txn(id, "a1", "2026-11-05", "X", amt);
+            t.category_id = category_id(&conn, category).unwrap();
+            upsert_txn(&conn, &t).unwrap();
+        }
+        let from = NaiveDate::from_ymd_opt(2026, 11, 1).unwrap();
+        let to = NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
+        assert_eq!(cashflow(&conn, from, to).unwrap().spending, 10000);
+        assert_eq!(spending_by_category(&conn, from, to).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn renaming_builtin_is_refused() {
+        let conn = open_in_memory().unwrap();
+        let dining = category_id(&conn, "Dining").unwrap().unwrap();
+        let err = rename_category(&conn, dining, "Food").unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("\"Dining\" is a built-in category")
+        );
+        assert_eq!(category_id(&conn, "Dining").unwrap(), Some(dining));
+        let custom = add_category(&conn, "Coffee", CategoryKind::Expense).unwrap();
+        rename_category(&conn, custom, "Cafe").unwrap();
+        assert_eq!(category_id(&conn, "Cafe").unwrap(), Some(custom));
     }
 
     #[test]
@@ -793,5 +867,20 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(list_txns(&conn, &f).unwrap().len(), 1);
+
+        upsert_txn(
+            &conn,
+            &sample_txn("t3", "a1", "2026-11-03", "SAVE 10% A_B \\", -100),
+        )
+        .unwrap();
+        for wildcard in ["%", "_", "\\", "0% a_b"] {
+            let f = TxnFilter {
+                search: Some(wildcard.into()),
+                ..Default::default()
+            };
+            let rows = list_txns(&conn, &f).unwrap();
+            assert_eq!(rows.len(), 1, "{wildcard}");
+            assert_eq!(rows[0].txn.id, "t3");
+        }
     }
 }

@@ -16,7 +16,9 @@ pub struct CsvTxn {
 
 fn parse_date(s: &str) -> Option<NaiveDate> {
     let s = s.trim();
-    ["%m/%d/%Y", "%Y-%m-%d", "%m/%d/%y", "%m-%d-%Y"]
+    // `%Y` takes any number of digits: it reads "11/15/26" as the year 26 and
+    // "11-05-26" as the year 11, so it goes after `%y`, which takes only two.
+    ["%m/%d/%y", "%m/%d/%Y", "%m-%d-%y", "%m-%d-%Y", "%Y-%m-%d"]
         .iter()
         .find_map(|f| NaiveDate::parse_from_str(s, f).ok())
 }
@@ -162,6 +164,21 @@ mod tests {
 
     fn d(y: i32, m: u32, day: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(y, m, day).unwrap()
+    }
+
+    #[test]
+    fn two_digit_year() {
+        for s in [
+            "11/15/26",
+            "11-15-26",
+            "11/15/2026",
+            "11-15-2026",
+            "2026-11-15",
+        ] {
+            assert_eq!(parse_date(s), Some(d(2026, 11, 15)), "{s}");
+        }
+        assert_eq!(parse_date("11-05-26"), Some(d(2026, 11, 5)));
+        assert_eq!(parse_date("2026-02-03"), Some(d(2026, 2, 3)));
     }
 
     #[test]

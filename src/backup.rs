@@ -198,13 +198,12 @@ pub fn import(
         )
         .context("restoring the backup")?;
         db::migrate(conn)?;
-        if let Some(access) = &payload.simplefin_access_url {
-            secrets::set(secrets::SIMPLEFIN_ACCESS_URL, access)?;
-        }
-        Ok((
-            counts(conn, payload.simplefin_access_url.is_some())?,
-            safety,
-        ))
+        // The data is already replaced, so a keyring failure must not report a failed import.
+        let connected = payload
+            .simplefin_access_url
+            .as_deref()
+            .is_some_and(|access| secrets::set(secrets::SIMPLEFIN_ACCESS_URL, access).is_ok());
+        Ok((counts(conn, connected)?, safety))
     })();
     let _ = std::fs::remove_file(&incoming);
     result

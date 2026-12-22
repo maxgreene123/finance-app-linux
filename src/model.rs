@@ -108,10 +108,10 @@ impl AccountGroup {
 
     pub fn label(self) -> &'static str {
         match self {
-            AccountGroup::Checking => "CHECKING",
-            AccountGroup::CreditCards => "CREDIT CARDS",
-            AccountGroup::Investing => "INVESTING",
-            AccountGroup::Loans => "LOANS",
+            AccountGroup::Checking => "Checking",
+            AccountGroup::CreditCards => "Credit cards",
+            AccountGroup::Investing => "Investing",
+            AccountGroup::Loans => "Loans",
         }
     }
 
@@ -244,8 +244,8 @@ pub fn format_money(c: Cents) -> String {
 
 /// Whole dollars, rounded: "$48,210".
 pub fn format_money_short(c: Cents) -> String {
-    let sign = if c < 0 { "-" } else { "" };
     let dollars = (c.unsigned_abs() + 50) / 100;
+    let sign = if c < 0 && dollars > 0 { "-" } else { "" };
     format!("{sign}${}", group_thousands(dollars))
 }
 
@@ -301,10 +301,9 @@ pub fn parse_money(s: &str) -> Option<Cents> {
     // Round half away from zero on the third decimal.
     let round_up = frac_digits.get(2).is_some_and(|d| *d >= 5);
     frac_digits.resize(2, 0);
-    let mut cents = whole * 100 + (frac_digits[0] * 10 + frac_digits[1]) as i64;
-    if round_up {
-        cents += 1;
-    }
+    let cents = whole
+        .checked_mul(100)?
+        .checked_add((frac_digits[0] * 10 + frac_digits[1]) as i64 + i64::from(round_up))?;
     Some(if negative { -cents } else { cents })
 }
 
@@ -359,6 +358,7 @@ mod tests {
         assert_eq!(format_money_short(4821049), "$48,210");
         assert_eq!(format_money_short(-4821050), "-$48,211");
         assert_eq!(format_money_short(99), "$1");
+        assert_eq!(format_money_short(-49), "$0");
     }
 
     #[test]
@@ -372,5 +372,6 @@ mod tests {
         assert_eq!(parse_money(".5"), Some(50));
         assert_eq!(parse_money(""), None);
         assert_eq!(parse_money("abc"), None);
+        assert_eq!(parse_money("999999999999999999"), None);
     }
 }

@@ -109,13 +109,16 @@ pub struct Config {
     /// RFC 3339.
     #[serde(default)]
     pub last_sync: Option<String>,
+    /// The id of the database `state` describes, also in its `meta` table.
+    #[serde(default)]
+    pub database: Option<String>,
     #[serde(default)]
     pub state: State,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config::for_device(new_device_id())
+        Config::for_device(random_id())
     }
 }
 
@@ -127,6 +130,7 @@ impl Config {
             device,
             nextcloud: None,
             last_sync: None,
+            database: None,
             state: State::default(),
         }
     }
@@ -156,7 +160,7 @@ impl Config {
 }
 
 /// A random UUID in the form the other apps use.
-fn new_device_id() -> String {
+fn random_id() -> String {
     let mut b = [0u8; 16];
     getrandom::getrandom(&mut b).expect("system random number generator");
     b[6] = (b[6] & 0x0f) | 0x40;
@@ -171,6 +175,14 @@ fn new_device_id() -> String {
         &hex[20..32]
     )
 }
+
+const DATABASE_ID: &str = "cloud_sync_db";
+
+/// Categories that no rule or manual choice uses.
+const UNUSED_CATEGORY: &str = "name = ?1
+    AND NOT EXISTS (SELECT 1 FROM rules WHERE category_id = categories.id)
+    AND NOT EXISTS (SELECT 1 FROM transactions
+                    WHERE category_id = categories.id AND category_source = 'user')";
 
 fn now_seconds() -> f64 {
     SystemTime::now()
@@ -244,6 +256,26 @@ pub fn snapshot(conn: &Connection) -> Result<BTreeMap<String, String>> {
 /// The values this device's database must change to: key → new value.
 pub type Changes = BTreeMap<String, Option<String>>;
 
+/// Records this device's changes since the last sync as edits made at `now`.
+fn stamp_edits(state: &mut State, local: &BTreeMap<String, String>, device: &str, now: f64) {
+    let keys: HashSet<&String> = local.keys().chain(state.observed.keys()).collect();
+    for key in keys {
+        let value = local.get(key);
+        let known = state.entries.get(key);
+        // A value that matches its entry was applied by a sync that didn't finish, not edited.
+        if value == state.observed.get(key) || known.is_some_and(|e| e.value.as_ref() == value) {
+            continue;
+        }
+        let entry = Entry {
+            value: value.cloned(),
+            // Later than the entry it replaces, even when that device's clock runs fast.
+            time: known.map_or(now, |e| now.max(e.time + 0.001)),
+            device: device.to_string(),
+        };
+        state.entries.insert(key.clone(), entry);
+    }
+}
+
 /// Records this device's changes since the last sync, then takes the newest
 /// value of each key from `remote`.
 pub fn merge(
@@ -253,17 +285,7 @@ pub fn merge(
     device: &str,
     now: f64,
 ) -> Changes {
-    let keys: HashSet<&String> = local.keys().chain(state.observed.keys()).collect();
-    for key in keys {
-        if local.get(key) != state.observed.get(key) {
-            let entry = Entry {
-                value: local.get(key).cloned(),
-                time: now,
-                device: device.to_string(),
-            };
-            state.entries.insert(key.clone(), entry);
-        }
-    }
+    stamp_edits(state, local, device, now);
     for file in remote
         .iter()
         .filter(|f| f.version == 1 && f.device != device)
@@ -289,6 +311,62 @@ fn differences(entries: &BTreeMap<String, Entry>, local: &BTreeMap<String, Strin
         .collect()
 }
 
+/// The `txn:` keys whose transaction isn't in the database.
+fn missing_txns<'a>(
+    conn: &Connection,
+    keys: impl Iterator<Item = &'a String>,
+) -> Result<HashSet<String>> {
+    let mut stmt = conn.prepare("SELECT 1 FROM transactions WHERE id = ?1")?;
+    let mut missing = HashSet::new();
+    for key in keys {
+        if let Some(id) = key.strip_prefix("txn:")
+            && !stmt.exists([id])?
+        {
+            missing.insert(key.clone());
+        }
+    }
+    Ok(missing)
+}
+
+/// Drops changes that `apply` would leave undone, so they don't count as
+/// changes on every sync. Their entries stay, to apply once they can.
+fn drop_blocked(
+    conn: &Connection,
+    local: &BTreeMap<String, String>,
+    changes: &mut Changes,
+) -> Result<()> {
+    let missing = missing_txns(conn, changes.keys())?;
+    changes.retain(|key, value| {
+        !missing.contains(key)
+            // Names are trimmed here but may not be on the device that sent them.
+            && value
+                .as_ref()
+                .is_none_or(|v| local.get(key).map(String::as_str) != Some(v.trim()))
+    });
+    // Applying these can free a category that is still in use now.
+    let frees_categories = changes
+        .keys()
+        .any(|key| key.starts_with("rule:") || key.starts_with("txn:"));
+    let mut unused = conn.prepare(&format!("SELECT 1 FROM categories WHERE {UNUSED_CATEGORY}"))?;
+    let mut blocked = Vec::new();
+    for (key, value) in changes.iter() {
+        let Some(name) = key.strip_prefix("category:") else {
+            continue;
+        };
+        let applies = match value {
+            Some(_) => name == name.trim() || db::category_id(conn, name.trim())?.is_none(),
+            None => frees_categories || unused.exists([name])?,
+        };
+        if !applies {
+            blocked.push(key.clone());
+        }
+    }
+    for key in blocked {
+        changes.remove(&key);
+    }
+    Ok(())
+}
+
 /// Writes merged values into the database and re-runs categorization. A choice
 /// for a transaction this device doesn't have yet waits until it arrives.
 pub fn apply(conn: &Connection, changes: &Changes) -> Result<()> {
@@ -302,6 +380,7 @@ pub fn apply(conn: &Connection, changes: &Changes) -> Result<()> {
     }
     for (key, value) in changes {
         if let (Some(name), Some(kind)) = (key.strip_prefix("category:"), value) {
+            let name = name.trim();
             let kind = CategoryKind::parse(kind);
             if let Some(id) = ids.get(name) {
                 tx.execute(
@@ -314,10 +393,16 @@ pub fn apply(conn: &Connection, changes: &Changes) -> Result<()> {
         }
     }
     let mut category_id = |name: &str| -> Result<i64> {
+        let name = name.trim();
         if let Some(id) = ids.get(name) {
             return Ok(*id);
         }
-        let id = db::add_category(&tx, name, CategoryKind::Expense)?;
+        // A built-in that was renamed here keeps its kind when another device still uses it.
+        let kind = db::DEFAULT_CATEGORIES
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map_or(CategoryKind::Expense, |(_, kind)| *kind);
+        let id = db::add_category(&tx, name, kind)?;
         ids.insert(name.to_string(), id);
         Ok(id)
     };
@@ -359,10 +444,7 @@ pub fn apply(conn: &Connection, changes: &Changes) -> Result<()> {
                 .any(|(default, _)| *default == name)
         {
             tx.execute(
-                "DELETE FROM categories WHERE name = ?1
-                 AND NOT EXISTS (SELECT 1 FROM rules WHERE category_id = categories.id)
-                 AND NOT EXISTS (SELECT 1 FROM transactions
-                                 WHERE category_id = categories.id AND category_source = 'user')",
+                &format!("DELETE FROM categories WHERE {UNUSED_CATEGORY}"),
                 [name],
             )?;
         }
@@ -375,39 +457,67 @@ pub fn apply(conn: &Connection, changes: &Changes) -> Result<()> {
     Ok(())
 }
 
+/// Records local edits now, so they carry the time they were made even when the
+/// other devices can't be reached until later. Only two-way sync shares edits.
+pub fn record_edits(conn: &Connection, config: &mut Config, data_dir: &Path) -> Result<()> {
+    if config.nextcloud.is_some() && config.mode == SyncMode::TwoWay {
+        let before = (config.database.clone(), config.state.observed.clone());
+        record_at(conn, config, now_seconds())?;
+        if before != (config.database.clone(), config.state.observed.clone()) {
+            config.save(data_dir)?;
+        }
+    }
+    Ok(())
+}
+
+/// Returns this device's values. A choice whose transaction is gone isn't an
+/// edit: banks replace pending transactions, and other devices may still have it.
+fn record_at(conn: &Connection, config: &mut Config, now: f64) -> Result<BTreeMap<String, String>> {
+    check_database(conn, config)?;
+    let missing = missing_txns(conn, config.state.observed.keys())?;
+    config
+        .state
+        .observed
+        .retain(|key, _| !missing.contains(key));
+    let local = snapshot(conn)?;
+    stamp_edits(&mut config.state, &local, &config.device, now);
+    config.state.observed = local.clone();
+    Ok(local)
+}
+
 /// One merge against the other devices' files: records local changes, applies
 /// remote ones, and returns this device's file to upload and whether the
-/// database changed. Clears observed transaction choices when there are no transactions,
-/// since that means a new or erased database, not that every choice was
-/// removed by hand.
+/// database changed. Calls `save` before changing the database, so after a
+/// crash the applied values aren't taken for local edits.
 pub fn sync_with(
     conn: &Connection,
     config: &mut Config,
     remote: &[SyncFile],
+    save: impl Fn(&Config) -> Result<()>,
 ) -> Result<(Option<SyncFile>, bool)> {
     if config.mode != SyncMode::TwoWay {
-        return Ok((None, download(conn, config, remote)?));
+        return Ok((None, download(conn, config, remote, save)?));
     }
-    let mut state = config.state.clone();
-    if !conn.query_row("SELECT EXISTS(SELECT 1 FROM transactions)", [], |r| {
-        r.get::<_, bool>(0)
-    })? {
-        state.observed.retain(|key, _| !key.starts_with("txn:"));
-    }
-    let local = snapshot(conn)?;
-    let changes = merge(&mut state, &local, remote, &config.device, now_seconds());
-    state.observed = if changes.is_empty() {
-        local
-    } else {
+    let now = now_seconds();
+    let local = record_at(conn, config, now)?;
+    let mut changes = merge(&mut config.state, &local, remote, &config.device, now);
+    drop_blocked(conn, &local, &mut changes)?;
+    if !changes.is_empty() {
+        save(config)?;
         apply(conn, &changes)?;
-        snapshot(conn)?
-    };
-    config.state = state;
+        config.state.observed = snapshot(conn)?;
+    }
     let file = SyncFile::new(&config.device, config.state.entries.clone());
     Ok((Some(file), !changes.is_empty()))
 }
 
-fn download(conn: &Connection, config: &mut Config, remote: &[SyncFile]) -> Result<bool> {
+fn download(
+    conn: &Connection,
+    config: &mut Config,
+    remote: &[SyncFile],
+    save: impl Fn(&Config) -> Result<()>,
+) -> Result<bool> {
+    check_database(conn, config)?;
     let files = remote
         .iter()
         .filter(|file| file.version == 1 && file.device != config.device);
@@ -429,11 +539,14 @@ fn download(conn: &Connection, config: &mut Config, remote: &[SyncFile]) -> Resu
         SyncMode::TwoWay => bail!("expected a download source"),
     }
     let local = snapshot(conn)?;
-    let changes = differences(&entries, &local);
-    apply(conn, &changes)?;
+    let mut changes = differences(&entries, &local);
+    drop_blocked(conn, &local, &mut changes)?;
+    merge_entries(&mut config.state.entries, &entries);
     let observed = if changes.is_empty() {
         local
     } else {
+        save(config)?;
+        apply(conn, &changes)?;
         snapshot(conn)?
     };
     // Only downloaded keys become observed. Local-only edits can still be shared when two-way sync resumes.
@@ -444,19 +557,53 @@ fn download(conn: &Connection, config: &mut Config, remote: &[SyncFile]) -> Resu
             config.state.observed.remove(key);
         }
     }
-    merge_entries(&mut config.state.entries, &entries);
     Ok(!changes.is_empty())
 }
 
-/// After a backup replaced the database: takes its values as already seen, so
-/// the next sync brings it up to date with the other devices instead of
-/// sending the backup's older values out as new edits.
+/// After a backup replaced the database: takes its shared values as already
+/// seen, so the next sync brings them up to date with the other devices instead
+/// of sending the backup's older values out as new edits. Values that were never
+/// shared still go out.
 pub fn adopt_database(conn: &Connection, config: &mut Config, data_dir: &Path) -> Result<()> {
     if config.nextcloud.is_some() {
-        config.state.observed = snapshot(conn)?;
+        adopt(conn, config)?;
         config.save(data_dir)?;
     }
     Ok(())
+}
+
+/// The id is always new: a backup of this database holds the old one, so
+/// restoring that by hand is noticed too.
+fn adopt(conn: &Connection, config: &mut Config) -> Result<()> {
+    let entries = &config.state.entries;
+    let mut observed = snapshot(conn)?;
+    observed.retain(|key, _| entries.contains_key(key));
+    let id = random_id();
+    db::meta_set(conn, DATABASE_ID, &id)?;
+    config.state.observed = observed;
+    config.database = Some(id);
+    Ok(())
+}
+
+/// Adopts the database if it isn't the one the state describes, such as after
+/// `finance.db` was deleted or restored by hand. Otherwise everything missing
+/// from it would be deleted on the other devices.
+fn check_database(conn: &Connection, config: &mut Config) -> Result<()> {
+    match (db::meta_get(conn, DATABASE_ID)?, &config.database) {
+        (None, None) => {
+            let id = random_id();
+            db::meta_set(conn, DATABASE_ID, &id)?;
+            config.database = Some(id);
+            Ok(())
+        }
+        // The state was not saved after the id was made.
+        (Some(id), None) => {
+            config.database = Some(id);
+            Ok(())
+        }
+        (found, known) if found == *known => Ok(()),
+        _ => adopt(conn, config),
+    }
 }
 
 /// A rule's identity, without its category. The pattern goes last because it
@@ -496,6 +643,31 @@ fn parse_rule_key(key: &str) -> Option<Rule> {
 mod tests {
     use super::*;
     use crate::db::{sample_account, sample_txn};
+
+    fn sync_with(
+        conn: &Connection,
+        config: &mut Config,
+        remote: &[SyncFile],
+    ) -> Result<(Option<SyncFile>, bool)> {
+        super::sync_with(conn, config, remote, |_| Ok(()))
+    }
+
+    fn add_txn(conn: &Connection, id: &str) {
+        db::upsert_account(conn, &sample_account("acc", "depository", 0)).unwrap();
+        db::upsert_txn(conn, &sample_txn(id, "acc", "2026-11-01", "SHOP", -900)).unwrap();
+    }
+
+    fn choose(conn: &Connection, id: &str, category: &str) {
+        let category = db::category_id(conn, category).unwrap().unwrap();
+        db::set_txn_category(conn, id, Some(category), CategorySource::User).unwrap();
+    }
+
+    fn peer(entries: &[(&str, Option<&str>, f64)]) -> SyncFile {
+        let entries = entries
+            .iter()
+            .map(|(key, value, time)| (key.to_string(), entry(*value, *time, "PEER")));
+        SyncFile::new("PEER", entries.collect())
+    }
 
     fn entry(value: Option<&str>, time: f64, device: &str) -> Entry {
         Entry {
@@ -709,5 +881,236 @@ mod tests {
             db::txn(&a, "t1").unwrap().unwrap().category_source,
             CategorySource::User
         );
+    }
+
+    #[test]
+    fn replaced_database_publishes_no_tombstones() {
+        let old = db::open_in_memory().unwrap();
+        let mut config = Config::for_device("A".into());
+        let coffee = db::add_category(&old, "Coffee", CategoryKind::Expense).unwrap();
+        categorize::add_contains_rule(&old, "CAFE", coffee).unwrap();
+        set_icon(&old, "Coffee", Some("mug.fill")).unwrap();
+        sync_with(&old, &mut config, &[]).unwrap();
+        let shared = snapshot(&old).unwrap();
+
+        // Deleted by hand: the new database has no id.
+        let new = db::open_in_memory().unwrap();
+        let (file, _) = sync_with(&new, &mut config, &[]).unwrap();
+        assert!(file.unwrap().entries.values().all(|e| e.value.is_some()));
+        assert_eq!(snapshot(&new).unwrap(), shared);
+
+        // Restored by hand from before that: another id.
+        db::delete_rule(&old, db::rules(&old).unwrap()[0].id).unwrap();
+        let (file, _) = sync_with(&old, &mut config, &[]).unwrap();
+        assert!(file.unwrap().entries.values().all(|e| e.value.is_some()));
+        assert_eq!(snapshot(&old).unwrap(), shared);
+
+        // The ids match again, so a removal is an edit.
+        set_icon(&old, "Coffee", None).unwrap();
+        let (file, _) = sync_with(&old, &mut config, &[]).unwrap();
+        assert_eq!(file.unwrap().entries["icon:Coffee"].value, None);
+    }
+
+    #[test]
+    fn copy_kept_before_an_import_is_a_replaced_database() {
+        let conn = db::open_in_memory().unwrap();
+        let mut config = Config::for_device("A".into());
+        sync_with(&conn, &mut config, &[]).unwrap();
+        let before = db::meta_get(&conn, DATABASE_ID).unwrap();
+        assert_eq!(before, config.database);
+        // An imported backup of this same database has the same id.
+        adopt(&conn, &mut config).unwrap();
+        assert_ne!(config.database, before);
+        assert_eq!(db::meta_get(&conn, DATABASE_ID).unwrap(), config.database);
+    }
+
+    #[test]
+    fn deleted_pending_row_publishes_no_tombstone() {
+        let conn = db::open_in_memory().unwrap();
+        let mut config = Config::for_device("A".into());
+        for id in ["pending", "other"] {
+            add_txn(&conn, id);
+            choose(&conn, id, "Dining");
+        }
+        sync_with(&conn, &mut config, &[]).unwrap();
+        db::delete_txn(&conn, "pending").unwrap();
+        db::set_txn_category(&conn, "other", None, CategorySource::None).unwrap();
+        let (file, changed) = sync_with(&conn, &mut config, &[]).unwrap();
+        let entries = file.unwrap().entries;
+        assert_eq!(entries["txn:pending"].value.as_deref(), Some("Dining"));
+        assert_eq!(entries["txn:other"].value, None);
+        assert!(!changed);
+    }
+
+    #[test]
+    fn adopted_database_takes_newer_shared_values() {
+        let conn = db::open_in_memory().unwrap();
+        let mut config = Config::for_device("A".into());
+        config.state.entries = peer(&[("icon:Dining", Some("mug.fill"), 5.0)]).entries;
+        set_icon(&conn, "Dining", Some("fork.knife")).unwrap();
+        adopt(&conn, &mut config).unwrap();
+        let (file, _) = sync_with(&conn, &mut config, &[]).unwrap();
+        assert_eq!(file.unwrap().entries["icon:Dining"].time, 5.0);
+        assert_eq!(category_icons(&conn).unwrap()["Dining"], "mug.fill");
+    }
+
+    #[test]
+    fn adopted_database_publishes_values_never_shared() {
+        let conn = db::open_in_memory().unwrap();
+        let mut config = Config::for_device("A".into());
+        db::add_category(&conn, "Coffee", CategoryKind::Expense).unwrap();
+        adopt(&conn, &mut config).unwrap();
+        let (file, _) = sync_with(&conn, &mut config, &[]).unwrap();
+        let entries = file.unwrap().entries;
+        assert_eq!(entries["category:Coffee"].value.as_deref(), Some("expense"));
+    }
+
+    #[test]
+    fn second_sync_reports_no_change() {
+        let file = peer(&[
+            ("txn:elsewhere", Some("Dining"), 5.0),
+            ("category:Cafe", None, 5.0),
+            ("category: Tea ", Some("expense"), 5.0),
+            ("rule:any|contains||||TEA", Some(" Tea "), 5.0),
+        ]);
+        for mode in [SyncMode::TwoWay, SyncMode::DownloadAll] {
+            let conn = db::open_in_memory().unwrap();
+            let mut config = Config::for_device("A".into());
+            config.mode = mode;
+            let cafe = db::add_category(&conn, "Cafe", CategoryKind::Expense).unwrap();
+            categorize::add_contains_rule(&conn, "LATTE", cafe).unwrap();
+            // Known here, so its removal elsewhere is newer than this device's value.
+            config.state.observed = map(&[("category:Cafe", "expense")]);
+            let files = [file.clone()];
+            assert!(sync_with(&conn, &mut config, &files).unwrap().1);
+            assert!(!sync_with(&conn, &mut config, &files).unwrap().1);
+            assert_eq!(db::category_id(&conn, "Cafe").unwrap(), Some(cafe));
+            assert!(config.state.entries.contains_key("txn:elsewhere"));
+            assert_eq!(config.state.entries["category:Cafe"].value, None);
+        }
+    }
+
+    #[test]
+    fn choice_applies_once_the_transaction_arrives() {
+        for mode in [SyncMode::TwoWay, SyncMode::DownloadAll] {
+            let conn = db::open_in_memory().unwrap();
+            let mut config = Config::for_device("A".into());
+            config.mode = mode;
+            let files = [peer(&[("txn:t1", Some("Dining"), 5.0)])];
+            assert!(!sync_with(&conn, &mut config, &files).unwrap().1);
+            add_txn(&conn, "t1");
+            assert!(sync_with(&conn, &mut config, &files).unwrap().1);
+            assert_eq!(snapshot(&conn).unwrap(), map(&[("txn:t1", "Dining")]));
+            assert_eq!(config.state.entries["txn:t1"].time, 5.0);
+        }
+    }
+
+    #[test]
+    fn stale_observed_with_a_matching_entry_is_not_restamped() {
+        let mut state = State {
+            entries: peer(&[("txn:a", Some("Gas"), 5.0), ("txn:b", None, 5.0)]).entries,
+            observed: map(&[("txn:a", "Dining"), ("txn:b", "Dining")]),
+        };
+        let before = state.entries.clone();
+        merge(&mut state, &map(&[("txn:a", "Gas")]), &[], "ME", 100.0);
+        assert_eq!(state.entries, before);
+    }
+
+    #[test]
+    fn crash_after_applying_does_not_restamp_remote_values() {
+        let conn = db::open_in_memory().unwrap();
+        let mut config = Config::for_device("A".into());
+        set_icon(&conn, "Dining", Some("fork.knife")).unwrap();
+        sync_with(&conn, &mut config, &[]).unwrap();
+        let time = config.state.entries["icon:Dining"].time + 10.0;
+        let files = [peer(&[("icon:Dining", Some("mug.fill"), time)])];
+        let saved = std::cell::RefCell::new(None);
+        super::sync_with(&conn, &mut config, &files, |c| {
+            *saved.borrow_mut() = Some(c.clone());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(category_icons(&conn).unwrap()["Dining"], "mug.fill");
+        // Restarts from the file saved before the database changed.
+        let mut config = saved.into_inner().unwrap();
+        let (file, _) = sync_with(&conn, &mut config, &[]).unwrap();
+        assert_eq!(
+            file.unwrap().entries["icon:Dining"],
+            entry(Some("mug.fill"), time, "PEER")
+        );
+    }
+
+    #[test]
+    fn local_edit_recorded_offline_loses_to_a_later_remote_edit() {
+        let conn = db::open_in_memory().unwrap();
+        let mut config = Config::for_device("A".into());
+        set_icon(&conn, "Dining", Some("fork.knife")).unwrap();
+        record_at(&conn, &mut config, 1000.0).unwrap();
+        let files = [peer(&[("icon:Dining", Some("mug.fill"), 2000.0)])];
+        sync_with(&conn, &mut config, &files).unwrap();
+        assert_eq!(category_icons(&conn).unwrap()["Dining"], "mug.fill");
+    }
+
+    #[test]
+    fn record_edits_saves_only_two_way_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = db::open_in_memory().unwrap();
+        let mut config = Config::for_device("A".into());
+        config.nextcloud = Some(NextcloudAccount {
+            server: "https://cloud.example".into(),
+            login_name: "me".into(),
+            user_id: "me".into(),
+            folder: "Finance".into(),
+        });
+        set_icon(&conn, "Dining", Some("fork.knife")).unwrap();
+        config.mode = SyncMode::DownloadAll;
+        record_edits(&conn, &mut config, dir.path()).unwrap();
+        assert!(!Config::path(dir.path()).exists());
+        config.mode = SyncMode::TwoWay;
+        record_edits(&conn, &mut config, dir.path()).unwrap();
+        let saved = Config::load(dir.path());
+        assert!(saved.state.entries.contains_key("icon:Dining"));
+        assert_eq!(saved.database, config.database);
+    }
+
+    #[test]
+    fn remote_names_are_trimmed_before_lookup() {
+        let conn = db::open_in_memory().unwrap();
+        let id = db::add_category(&conn, "Coffee", CategoryKind::Expense).unwrap();
+        let changes = [
+            ("category: Coffee ".into(), Some("income".into())),
+            ("rule:any|contains||||CAFE".into(), Some(" Coffee ".into())),
+        ];
+        apply(&conn, &changes.into()).unwrap();
+        assert_eq!(db::rules(&conn).unwrap()[0].category_id, id);
+    }
+
+    #[test]
+    fn edit_after_a_peer_with_a_fast_clock_still_wins() {
+        let file = peer(&[("txn:a", Some("Gas"), 5000.0)]);
+        let mut state = State {
+            entries: file.entries.clone(),
+            observed: map(&[("txn:a", "Gas")]),
+        };
+        let local = map(&[("txn:a", "Dining")]);
+        let changes = merge(&mut state, &local, &[file], "ME", 100.0);
+        assert!(changes.is_empty());
+        assert_eq!(state.entries["txn:a"].value.as_deref(), Some("Dining"));
+    }
+
+    #[test]
+    fn remote_choice_of_a_missing_income_keeps_kind_income() {
+        let conn = db::open_in_memory().unwrap();
+        let income = db::category_id(&conn, "Income").unwrap().unwrap();
+        // Older versions could rename a built-in category.
+        conn.execute("UPDATE categories SET name = 'Pay' WHERE id = ?1", [income])
+            .unwrap();
+        add_txn(&conn, "t1");
+        apply(&conn, &[("txn:t1".into(), Some("Income".into()))].into()).unwrap();
+        let t = db::txn(&conn, "t1").unwrap().unwrap();
+        let categories = db::categories(&conn).unwrap();
+        let category = categories.iter().find(|c| Some(c.id) == t.category_id);
+        assert_eq!(category.unwrap().kind, CategoryKind::Income);
+        assert_eq!(category.unwrap().name, "Income");
     }
 }

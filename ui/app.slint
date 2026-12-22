@@ -2,12 +2,12 @@ import "../assets/fonts/JetBrainsMonoNerdFont-Regular.ttf";
 import "../assets/fonts/JetBrainsMonoNerdFont-Bold.ttf";
 
 import { ListView } from "std-widgets.slint";
-import { FlatField } from "components/flat-field.slint";
+import { GlassField } from "components/glass-field.slint";
 import { PickerDialog } from "components/picker-dialog.slint";
 import { Theme } from "theme.slint";
 import { AccountRow, SpendRow, TxnRow, RuleRow, PickRow } from "types.slint";
-import { Label } from "components/label.slint";
-import { FlatButton } from "components/flat-button.slint";
+import { Label, TileTitle, SectionHeader } from "components/label.slint";
+import { GlassButton } from "components/glass-button.slint";
 import { TopBar } from "bar.slint";
 import { Dashboard } from "panels/dashboard.slint";
 import { AccountsPanel } from "panels/accounts.slint";
@@ -17,6 +17,7 @@ import { SettingsPanel } from "panels/settings.slint";
 import { WelcomePanel } from "panels/welcome.slint";
 
 export { AccountRow, SpendRow, TxnRow, RuleRow, PickRow }
+export { Theme }
 
 export component AppWindow inherits Window {
     title: "Finance";
@@ -25,6 +26,7 @@ export component AppWindow inherits Window {
     preferred-height: 780px;
     min-width: 820px;
     min-height: 560px;
+    // Translucent: Hyprland frosts what shows through.
     background: Theme.background;
     default-font-family: Theme.family;
     default-font-size: Theme.font-size;
@@ -150,12 +152,14 @@ export component AppWindow inherits Window {
     callback cancel-import();
 
     function go(p: string) {
+        // A confirmation left armed would act on the next click, whenever that is.
+        root.confirm-reset = false;
+        root.confirm-disconnect = false;
         root.panel = p;
         root.navigated(p);
     }
 
     Rectangle {
-        visible: root.dialog == "";
         bar := TopBar {
             visible: root.panel != "welcome";
             x: 0px;
@@ -170,38 +174,36 @@ export component AppWindow inherits Window {
             sync-now => { root.sync-now(); }
         }
 
-        // Bordered panel (PanelHost.qml).
+        // The window is the glass frame (PanelHost.qml); panels lay glass tiles on it.
         frame := Rectangle {
-            x: 12px;
-            y: Theme.bar-height + 12px;
-            width: parent.width - 24px;
-            height: parent.height - Theme.bar-height - 24px;
-            background: Theme.background;
-            border-width: 1px;
-            border-color: Theme.border;
+            y: Theme.bar-height;
+            height: parent.height - Theme.bar-height;
 
             VerticalLayout {
-                padding: 16px;
-                spacing: 8px;
+                padding: 12px;
+                spacing: 10px;
                 HorizontalLayout {
-                    Label {
-                        text: "[ " + (root.panel == "welcome" ? "WELCOME TO FINANCE" : root.panel == "dash" ? "DASHBOARD" : root.panel == "accts" ? "ACCOUNTS" : root.panel == "txns" ? "TRANSACTIONS" : root.panel == "rules" ? "RULES" : "SETTINGS") + " ]";
-                        font-weight: 700;
+                    padding-left: 4px;
+                    spacing: 10px;
+                    height: 26px;
+                    TileTitle {
+                        text: root.panel == "welcome" ? "Welcome to Finance" : root.panel == "dash" ? "Dashboard" : root.panel == "accts" ? "Accounts" : root.panel == "txns" ? "Transactions" : root.panel == "rules" ? "Rules" : "Settings";
                         horizontal-stretch: 1;
                     }
-                    if root.busy: Label {
-                        text: "syncing…";
-                        color: Theme.muted;
+                    if root.busy: SectionHeader {
+                        text: "Syncing…";
                     }
-                    if root.panel != "dash" && root.panel != "welcome": FlatButton {
-                        compact: true;
-                        text: "[×]";
+                    if root.panel != "dash" && root.panel != "welcome": GlassButton {
+                        small: true;
+                        flat: true;
+                        text: "Close";
                         clicked => { root.go("dash"); }
                     }
                 }
                 if root.message != "": Label {
                     text: root.message;
                     color: root.message-error ? Theme.warning : Theme.muted;
+                    font-size: Theme.control-size;
                     wrap: word-wrap;
                 }
                 Rectangle {
@@ -339,7 +341,7 @@ export component AppWindow inherits Window {
     if root.dialog == "category" || root.dialog == "icon": PickerDialog {
         title: root.picker-title;
         close => { root.dialog = ""; }
-        FlatField {
+        GlassField {
             placeholder: root.dialog == "icon" ? "Search icons" : "Search or create a category";
             text <=> root.picker-query;
             edited => { root.picker-query-changed(); }
@@ -349,38 +351,41 @@ export component AppWindow inherits Window {
         ListView {
             height: min(300px, root.height / 2);
             for row in root.picker-rows: VerticalLayout {
-                if row.header: Label {
+                if row.header: SectionHeader {
                     height: 28px;
                     text: row.label;
-                    color: Theme.muted;
                 }
-                if !row.header: FlatButton {
+                if !row.header: GlassButton {
+                    list-row: true;
                     text: row.label;
                     active: row.selected;
-                    text-alignment: left;
-                    horizontal-stretch: 1;
                     clicked => { root.picker-choose(row.index); }
                 }
             }
         }
-        if root.picker-can-create: FlatButton {
-            text: "[CREATE CATEGORY]";
+        if root.picker-can-create: GlassButton {
+            text: "Create category";
             clicked => { root.picker-create(); }
         }
     }
 
     if root.dialog == "nextcloud" || root.dialog == "cloud-folder": PickerDialog {
         title: root.dialog == "nextcloud" ? "Connect Nextcloud" : "Change sync folder";
+        // A stray click must not cancel a sign-in that waits on the browser.
+        scrim-closes: !root.nc-waiting;
         close => { root.nextcloud-cancel(); }
-        if root.dialog == "nextcloud": FlatField {
+        if root.dialog == "nextcloud": GlassField {
             placeholder: "Server, such as cloud.example.com";
             text <=> root.nc-server;
             accepted => { root.nextcloud-sign-in(); }
             init => { self.focus(); }
         }
-        FlatField {
+        GlassField {
             placeholder: "Sync folder";
             text <=> root.nc-folder;
+            init => {
+                if (root.dialog == "cloud-folder") { self.focus(); }
+            }
             accepted => {
                 if (root.dialog == "nextcloud") { root.nextcloud-sign-in(); }
                 else { root.save-cloud-folder(); }
@@ -389,14 +394,16 @@ export component AppWindow inherits Window {
         Label {
             text: root.nc-waiting ? "Grant access in your browser." : "Use the same Nextcloud folder on each device.";
             color: Theme.muted;
+            font-size: Theme.control-size;
         }
         if root.dialog-error != "": Label {
             text: root.dialog-error;
             color: Theme.warning;
             wrap: word-wrap;
         }
-        FlatButton {
-            text: root.dialog == "nextcloud" ? "[SIGN IN]" : "[SAVE FOLDER]";
+        GlassButton {
+            active: true;
+            text: root.dialog == "nextcloud" ? "Sign in" : "Save folder";
             enabled: !root.nc-waiting;
             clicked => {
                 if (root.dialog == "nextcloud") { root.nextcloud-sign-in(); }

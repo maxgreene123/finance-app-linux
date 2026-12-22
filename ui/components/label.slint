@@ -9,10 +9,21 @@ export component Label inherits Text {
     vertical-alignment: center;
 }
 
-// Muted section header.
+// Title of a tile or panel (TileHeader.qml).
+export component TileTitle inherits Text {
+    color: Theme.text;
+    font-family: Theme.family;
+    font-size: Theme.title-size;
+    font-weight: 700;
+    overflow: elide;
+    vertical-alignment: center;
+}
+
+// Muted status line or column header.
 export component SectionHeader inherits Text {
     color: Theme.muted;
     font-family: Theme.family;
     font-size: Theme.small-size;
+    overflow: elide;
     vertical-alignment: center;
 }

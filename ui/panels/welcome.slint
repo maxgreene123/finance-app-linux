@@ -1,7 +1,14 @@
 import { Theme } from "../theme.slint";
-import { Label, SectionHeader } from "../components/label.slint";
-import { FlatButton } from "../components/flat-button.slint";
-import { FlatField } from "../components/flat-field.slint";
+import { Label, TileTitle } from "../components/label.slint";
+import { GlassButton } from "../components/glass-button.slint";
+import { GlassField } from "../components/glass-field.slint";
+import { GlassTile } from "../components/glass-tile.slint";
+
+component Hint inherits Label {
+    color: Theme.muted;
+    font-size: Theme.control-size;
+    wrap: word-wrap;
+}
 
 // First run: connect SimpleFIN or import a backup.
 export component WelcomePanel {
@@ -19,84 +26,83 @@ export component WelcomePanel {
     VerticalLayout {
         alignment: start;
         spacing: 10px;
-        Label {
-            text: "Finance shows your balances and spending and sorts transactions into categories. To begin, connect your banks through SimpleFIN Bridge.";
-            wrap: word-wrap;
-        }
-
-        SectionHeader { text: "CONNECT SIMPLEFIN BRIDGE"; }
-        Label {
-            text: "1. Open SimpleFIN Bridge, sign in, and add your banks there.\n2. Create a new app connection and copy the setup token.\n3. Paste it below and click [CONNECT]. Your accounts and transactions load right away.";
-            color: Theme.muted;
-            wrap: word-wrap;
-        }
-        HorizontalLayout {
-            spacing: 8px;
-            FlatButton {
-                text: "[OPEN SIMPLEFIN BRIDGE]";
-                clicked => { root.open-bridge(); }
-            }
-            Rectangle { horizontal-stretch: 1; }
-        }
-        HorizontalLayout {
-            spacing: 8px;
-            FlatField {
-                text <=> root.setup-token;
-                input-type: InputType.password;
-                placeholder: "paste your SimpleFIN setup token";
-                accepted => { root.connect(); }
-            }
-            FlatButton {
-                text: "[CONNECT]";
-                enabled: !root.busy;
-                clicked => { root.connect(); }
+        VerticalLayout {
+            padding-left: 4px;
+            padding-right: 4px;
+            Hint {
+                text: "Finance shows your balances and spending and sorts transactions into categories. To begin, connect your banks through SimpleFIN Bridge.";
             }
         }
 
-        SectionHeader {
-            text: "OR MOVE YOUR DATA FROM ANOTHER COMPUTER";
+        GlassTile {
+            TileTitle { text: "Connect SimpleFIN Bridge"; }
+            Hint {
+                text: "1. Open SimpleFIN Bridge, sign in, and add your banks there.\n2. Create a new app connection and copy the setup token.\n3. Paste it below and choose Connect. Your accounts and transactions load right away.";
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                GlassField {
+                    text <=> root.setup-token;
+                    input-type: InputType.password;
+                    placeholder: "Paste your SimpleFIN setup token";
+                    accepted => { root.connect(); }
+                }
+                GlassButton {
+                    text: "Open SimpleFIN Bridge";
+                    clicked => { root.open-bridge(); }
+                }
+                GlassButton {
+                    active: true;
+                    text: "Connect";
+                    enabled: !root.busy;
+                    clicked => { root.connect(); }
+                }
+            }
         }
-        Label {
-            text: "On the other computer: [SETTINGS] → [EXPORT BACKUP]. Then pick that .finbak file here and enter its passphrase.";
-            color: Theme.muted;
-            wrap: word-wrap;
-        }
-        HorizontalLayout {
-            spacing: 8px;
-            FlatField {
-                text <=> root.backup-passphrase;
-                input-type: InputType.password;
-                placeholder: "backup passphrase";
+
+        GlassTile {
+            TileTitle { text: "Or move your data from another computer"; }
+            Hint {
+                text: "On the other computer, open Settings and choose Export backup. Then enter its passphrase here and pick that .finbak file.";
             }
-            FlatButton {
-                text: "[IMPORT BACKUP]";
-                enabled: !root.busy;
-                clicked => { root.import-backup(); }
+            HorizontalLayout {
+                spacing: 8px;
+                GlassField {
+                    text <=> root.backup-passphrase;
+                    input-type: InputType.password;
+                    placeholder: "Backup passphrase";
+                }
+                GlassButton {
+                    text: "Import backup";
+                    enabled: !root.busy;
+                    clicked => { root.import-backup(); }
+                }
             }
-        }
-        if root.import-pending != "": HorizontalLayout {
-            spacing: 8px;
-            Label {
-                text: "Ready to import " + root.import-pending;
-                color: Theme.warning;
-                horizontal-stretch: 1;
-            }
-            FlatButton {
-                text: "[CONFIRM IMPORT]";
-                color: Theme.warning;
-                enabled: !root.busy;
-                clicked => { root.confirm-import(); }
-            }
-            FlatButton {
-                text: "[CANCEL]";
-                clicked => { root.cancel-import(); }
+            if root.import-pending != "": HorizontalLayout {
+                spacing: 8px;
+                Label {
+                    text: "Ready to import " + root.import-pending;
+                    color: Theme.warning;
+                    font-size: Theme.control-size;
+                    horizontal-stretch: 1;
+                }
+                GlassButton {
+                    text: "Confirm import";
+                    color: Theme.warning;
+                    enabled: !root.busy;
+                    clicked => { root.confirm-import(); }
+                }
+                GlassButton {
+                    text: "Cancel";
+                    clicked => { root.cancel-import(); }
+                }
             }
         }
 
         HorizontalLayout {
-            padding-top: 12px;
-            FlatButton {
-                text: "[SKIP FOR NOW]";
+            GlassButton {
+                flat: true;
+                text: "Skip for now";
                 color: Theme.muted;
                 clicked => { root.skip(); }
             }

@@ -1,7 +1,11 @@
 //! Built-in merchant rules, normalized with `normalize_merchant` and matched on
-//! word boundaries. The longest wins ("UBER EATS" over "UBER").
+//! word boundaries. The longest wins ("UBER EATS" over "UBER"), after `TRADES`.
 
 use super::Sign::{self, Any, Inflow, Outflow};
+
+/// Rules checked before all others: a trade names the company it is in
+/// ("YOU SOLD STARBUCKS CORP").
+pub const TRADES: &[&str] = &["YOU BOUGHT", "YOU SOLD", "REINVESTMENT"];
 
 pub static DEFAULT_RULES: &[(&str, Sign, &str)] = &[
     ("PAYROLL", Inflow, "Income"),
@@ -41,10 +45,15 @@ pub static DEFAULT_RULES: &[(&str, Sign, &str)] = &[
     ("PURCHASE INTO", Any, "Transfers"),
     ("REDEMPTION INTO", Any, "Transfers"),
     ("REDEMPTION FROM", Any, "Transfers"),
+    ("YOU BOUGHT", Any, "Transfers"),
+    ("YOU SOLD", Any, "Transfers"),
+    ("REINVESTMENT", Any, "Transfers"),
     ("RENT PAYMENT", Outflow, "Rent & Mortgage"),
     ("BILT RENT", Outflow, "Rent & Mortgage"),
     ("MORTGAGE", Outflow, "Rent & Mortgage"),
     ("MTG PYMT", Outflow, "Rent & Mortgage"),
+    ("RENT A CAR", Any, "Travel"),
+    ("RENT-A-CAR", Any, "Travel"),
     ("RENT", Outflow, "Rent & Mortgage"),
     ("TRADER JOE'S", Any, "Groceries"),
     ("WHOLE FOODS", Any, "Groceries"),

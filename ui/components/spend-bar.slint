@@ -1,7 +1,7 @@
 import { Theme } from "../theme.slint";
 import { Label } from "label.slint";
 
-// Category spending row; bar styled like FlatSlider.qml.
+// Category spending row; bar styled like MeterTile.qml.
 export component SpendBar {
     in property <string> category;
     in property <string> amount;
@@ -12,23 +12,27 @@ export component SpendBar {
         spacing: 10px;
         Label {
             text: root.category;
+            font-size: Theme.control-size;
             width: 150px;
         }
         Rectangle {
             horizontal-stretch: 1;
-            track := Rectangle {
-                y: (parent.height - 6px) / 2;
-                height: 6px;
+            Rectangle {
+                y: (parent.height - 4px) / 2;
+                height: 4px;
+                border-radius: 2px;
                 background: Theme.selected;
                 Rectangle {
                     x: 0px;
                     width: parent.width * clamp(root.fraction, 0, 1);
-                    background: Theme.muted;
+                    border-radius: 2px;
+                    background: Theme.accent-on-glass;
                 }
             }
         }
         Label {
             text: root.amount;
+            font-size: Theme.control-size;
             width: 100px;
             horizontal-alignment: right;
         }

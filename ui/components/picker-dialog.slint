@@ -1,31 +1,50 @@
 import { Theme } from "../theme.slint";
-import { Label } from "label.slint";
-import { FlatButton } from "flat-button.slint";
+import { TileTitle } from "label.slint";
+import { GlassButton } from "glass-button.slint";
 
+// A centered frame (PanelHost.qml) over a scrim; Escape or a click outside closes it.
 export component PickerDialog inherits FocusScope {
     in property <string> title;
+    // Off while closing would cancel something the user is waiting on.
+    in property <bool> scrim-closes: true;
     callback close();
     key-pressed(event) => {
         if (event.text == Key.Escape) {
             root.close();
             return accept;
         }
+        // Tab would walk into the panel behind the scrim.
+        if (event.text == Key.Tab || event.text == Key.Backtab) {
+            return accept;
+        }
         return reject;
+    }
+    Rectangle {
+        background: Theme.scrim;
+        TouchArea {
+            clicked => {
+                if (root.scrim-closes) { root.close(); }
+            }
+            // Keeps the wheel from scrolling the panel behind.
+            scroll-event(event) => { return accept; }
+        }
     }
     Rectangle {
         width: min(500px, root.width - 32px);
         height: content.preferred-height;
         x: (root.width - self.width) / 2;
         y: (root.height - self.height) / 2;
-        background: Theme.background;
+        border-radius: Theme.panel-radius;
+        background: Theme.raised;
         border-width: 1px;
-        border-color: Theme.border;
+        border-color: Theme.glass-border;
+        TouchArea { }
         content := VerticalLayout {
             padding: 16px;
-            spacing: 8px;
+            spacing: 10px;
             HorizontalLayout {
-                Label { text: root.title; font-weight: 700; horizontal-stretch: 1; }
-                FlatButton { text: "[CLOSE]"; clicked => { root.close(); } }
+                TileTitle { text: root.title; horizontal-stretch: 1; }
+                GlassButton { small: true; flat: true; text: "Close"; clicked => { root.close(); } }
             }
             @children
         }

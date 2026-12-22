@@ -1,76 +1,83 @@
 import { ListView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { AccountRow } from "../types.slint";
-import { Label, SectionHeader } from "../components/label.slint";
-import { FlatButton } from "../components/flat-button.slint";
+import { Label, TileTitle, SectionHeader } from "../components/label.slint";
+import { GlassButton } from "../components/glass-button.slint";
+import { GlassTile } from "../components/glass-tile.slint";
 
 component AccountLine {
     in property <AccountRow> line;
+    in property <bool> first;
     in property <bool> busy;
     callback relink(string);
     callback toggle-hidden(string);
     callback import-into(string);
 
-    height: root.line.is-header ? 44px : 32px;
-    VerticalLayout {
+    height: !root.line.is-header ? 30px : root.first ? 28px : 42px;
     if root.line.is-header: HorizontalLayout {
-        spacing: 12px;
-        padding-top: 8px;
-        Label {
-            text: root.line.label;
-            font-weight: 700;
-            horizontal-stretch: 1;
-        }
-        Label {
+        spacing: 10px;
+        padding-top: root.first ? 0px : 14px;
+        padding-bottom: 2px;
+        padding-right: 12px;
+        TileTitle { text: root.line.label; }
+        // A long bank error shrinks, not the bank's name or the Fix button.
+        SectionHeader {
             text: root.line.detail;
-            color: Theme.muted;
+            horizontal-stretch: 1;
+            horizontal-alignment: right;
         }
-        if root.line.status == "relink" || root.line.status == "error": FlatButton {
-            compact: true;
-            text: "[FIX]";
+        if root.line.status == "relink" || root.line.status == "error": GlassButton {
+            small: true;
+            text: "Fix";
             color: Theme.warning;
             enabled: !root.busy;
             clicked => { root.relink(root.line.item-id); }
         }
-        if root.line.status == "ok": Label {
-            text: "[OK]";
+        if root.line.status == "ok": SectionHeader {
+            text: "OK";
             color: Theme.success;
         }
-        if root.line.status == "file": Label {
-            text: "[FILE]";
-            color: Theme.muted;
-        }
+        if root.line.status == "file": SectionHeader { text: "File"; }
     }
     if !root.line.is-header: HorizontalLayout {
         spacing: 12px;
-        padding-left: 12px;
+        padding-top: 2px;
+        padding-bottom: 2px;
+        padding-right: 12px;
         Label {
             text: root.line.label;
             horizontal-stretch: 1;
             color: root.line.hidden ? Theme.border : Theme.text;
+            font-size: Theme.control-size;
         }
         Label {
             text: root.line.detail;
             width: 120px;
             color: Theme.muted;
+            font-size: Theme.control-size;
         }
         Label {
             text: root.line.balance;
             width: 130px;
             horizontal-alignment: right;
             color: root.line.hidden ? Theme.border : root.line.negative ? Theme.error : Theme.text;
+            font-size: Theme.control-size;
         }
-        FlatButton {
-            compact: true;
-            text: root.line.hidden ? "[SHOW]" : "[HIDE]";
-            clicked => { root.toggle-hidden(root.line.id); }
+        HorizontalLayout {
+            spacing: 2px;
+            GlassButton {
+                small: true;
+                flat: true;
+                text: root.line.hidden ? "Show" : "Hide";
+                clicked => { root.toggle-hidden(root.line.id); }
+            }
+            GlassButton {
+                small: true;
+                flat: true;
+                text: "Import";
+                clicked => { root.import-into(root.line.id); }
+            }
         }
-        FlatButton {
-            compact: true;
-            text: "[IMPORT]";
-            clicked => { root.import-into(root.line.id); }
-        }
-    }
     }
 }
 
@@ -85,38 +92,46 @@ export component AccountsPanel {
     callback import-into(string);
 
     VerticalLayout {
-        spacing: 8px;
-        HorizontalLayout {
-            spacing: 4px;
-            FlatButton {
-                text: "[+ ADD BANK]";
-                enabled: !root.busy;
-                clicked => { root.link-bank(); }
+        spacing: 10px;
+        GlassTile {
+            HorizontalLayout {
+                spacing: 8px;
+                GlassButton {
+                    text: "Add bank";
+                    enabled: !root.busy;
+                    clicked => { root.link-bank(); }
+                }
+                GlassButton {
+                    text: "Import file";
+                    clicked => { root.import-file(); }
+                }
+                GlassButton {
+                    active: true;
+                    text: "Sync now";
+                    enabled: !root.busy;
+                    clicked => { root.sync-now(); }
+                }
+                Rectangle { horizontal-stretch: 1; }
             }
-            FlatButton {
-                text: "[IMPORT FILE]";
-                clicked => { root.import-file(); }
-            }
-            FlatButton {
-                text: "[SYNC NOW]";
-                enabled: !root.busy;
-                clicked => { root.sync-now(); }
-            }
-            Rectangle { horizontal-stretch: 1; }
         }
-        if root.rows.length == 0: Label {
-            text: "No accounts. Paste your SimpleFIN setup token in [SETTINGS], or import an OFX/QFX/CSV file.";
-            color: Theme.muted;
-            wrap: word-wrap;
-        }
-        ListView {
+        GlassTile {
             vertical-stretch: 1;
-            for row in root.rows: AccountLine {
-                line: row;
-                busy: root.busy;
-                relink(id) => { root.relink(id); }
-                toggle-hidden(id) => { root.toggle-hidden(id); }
-                import-into(id) => { root.import-into(id); }
+            if root.rows.length == 0: Label {
+                text: "No accounts. Paste your SimpleFIN setup token in [SETTINGS], or import an OFX/QFX/CSV file.";
+                color: Theme.muted;
+                font-size: Theme.control-size;
+                wrap: word-wrap;
+            }
+            ListView {
+                vertical-stretch: 1;
+                for row[i] in root.rows: AccountLine {
+                    line: row;
+                    first: i == 0;
+                    busy: root.busy;
+                    relink(id) => { root.relink(id); }
+                    toggle-hidden(id) => { root.toggle-hidden(id); }
+                    import-into(id) => { root.import-into(id); }
+                }
             }
         }
     }

@@ -1,0 +1,18 @@
+import { Theme } from "../theme.slint";
+
+// GlassTile.qml: a rounded glass tile; children stack in a padded column.
+export component GlassTile inherits Rectangle {
+    in property <length> tile-padding: 12px;
+    in property <length> spacing: 10px;
+
+    border-radius: Theme.tile-radius;
+    background: Theme.tile;
+    border-width: 1px;
+    border-color: Theme.tile-border;
+
+    VerticalLayout {
+        padding: root.tile-padding;
+        spacing: root.spacing;
+        @children
+    }
+}

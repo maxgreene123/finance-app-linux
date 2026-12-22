@@ -13,4 +13,5 @@ pub mod nextcloud;
 pub mod secrets;
 pub mod simplefin;
 pub mod sync;
+mod system_theme;
 pub mod transfers;

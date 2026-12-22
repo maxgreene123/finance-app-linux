@@ -1,9 +1,38 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
-import { Label, SectionHeader } from "../components/label.slint";
-import { FlatButton } from "../components/flat-button.slint";
-import { FlatField } from "../components/flat-field.slint";
-import { FlatCombo } from "../components/flat-combo.slint";
+import { Label, TileTitle, SectionHeader } from "../components/label.slint";
+import { GlassButton } from "../components/glass-button.slint";
+import { GlassCombo } from "../components/glass-combo.slint";
+import { GlassField } from "../components/glass-field.slint";
+import { GlassTile } from "../components/glass-tile.slint";
+
+// TileHeader.qml: a title over a status line, with buttons on the right.
+component TileHeader {
+    in property <string> title;
+    in property <string> subtitle;
+    in property <color> subtitle-color: Theme.muted;
+
+    HorizontalLayout {
+        spacing: 8px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 1px;
+            TileTitle { text: root.title; }
+            if root.subtitle != "": SectionHeader {
+                text: root.subtitle;
+                color: root.subtitle-color;
+            }
+        }
+        @children
+    }
+}
+
+component Hint inherits Label {
+    color: Theme.muted;
+    font-size: Theme.control-size;
+    wrap: word-wrap;
+}
 
 export component SettingsPanel {
     in-out property <string> setup-token;
@@ -43,227 +72,207 @@ export component SettingsPanel {
     callback cancel-import();
 
     ScrollView {
-    VerticalLayout {
-        padding-right: 12px;
-        spacing: 8px;
-        alignment: start;
-        SectionHeader { text: "SIMPLEFIN BRIDGE"; }
-        HorizontalLayout {
-            spacing: 12px;
-            Label {
-                text: "Status";
-                width: 130px;
-                color: Theme.muted;
-            }
-            Label {
-                text: root.connected ? "[CONNECTED]" : "[NOT CONNECTED]";
-                color: root.connected ? Theme.success : Theme.warning;
-            }
-            Rectangle { horizontal-stretch: 1; }
-            FlatButton {
-                text: "[OPEN SIMPLEFIN BRIDGE]";
-                clicked => { root.open-bridge(); }
-            }
-            if root.connected: FlatButton {
-                text: root.confirm-disconnect ? "[CONFIRM DISCONNECT]" : "[DISCONNECT]";
-                color: root.confirm-disconnect ? Theme.error : Theme.text;
-                clicked => { root.disconnect(); }
-            }
-        }
-        HorizontalLayout {
-            spacing: 12px;
-            Label {
-                text: "Setup token";
-                width: 130px;
-                color: Theme.muted;
-            }
-            FlatField {
-                text <=> root.setup-token;
-                input-type: InputType.password;
-                placeholder: root.connected ? "connected · paste a new token only to replace it" : "paste the setup token from bridge.simplefin.org";
-            }
-            FlatButton {
-                text: "[CONNECT]";
-                enabled: !root.busy;
-                clicked => { root.connect(); }
-            }
-        }
-        Label {
-            text: "The token is used once. The access key it returns is stored in the OS keychain. Add or fix banks on the Bridge website; they appear here on the next sync.";
-            color: Theme.muted;
-            wrap: word-wrap;
-        }
+        VerticalLayout {
+            padding-right: 12px;
+            spacing: 10px;
+            alignment: start;
 
-        SectionHeader { text: "SYNC"; }
-        HorizontalLayout {
-            spacing: 12px;
-            Label {
-                text: "Auto sync";
-                width: 130px;
-                color: Theme.muted;
+            GlassTile {
+                TileHeader {
+                    title: "SimpleFIN Bridge";
+                    subtitle: root.connected ? "Connected" : "Not connected";
+                    subtitle-color: root.connected ? Theme.success : Theme.warning;
+                    GlassButton {
+                        text: "Open SimpleFIN Bridge";
+                        clicked => { root.open-bridge(); }
+                    }
+                    if root.connected: GlassButton {
+                        text: root.confirm-disconnect ? "Confirm disconnect" : "Disconnect";
+                        color: root.confirm-disconnect ? Theme.error : Theme.text;
+                        clicked => { root.disconnect(); }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    GlassField {
+                        text <=> root.setup-token;
+                        input-type: InputType.password;
+                        placeholder: root.connected ? "Setup token · paste a new one only to replace the connection" : "Paste the setup token from bridge.simplefin.org";
+                    }
+                    GlassButton {
+                        active: !root.connected;
+                        text: "Connect";
+                        enabled: !root.busy;
+                        clicked => { root.connect(); }
+                    }
+                }
+                Hint {
+                    text: "The token is used once. The access key it returns is stored in the OS keychain. Add or fix banks on the Bridge website; they appear here on the next sync.";
+                }
             }
-            FlatCombo {
-                width: 220px;
-                model: ["Off", "Every hour", "Every 6 hours", "Every 12 hours", "Every 24 hours"];
-                current-index <=> root.interval-index;
-            }
-            Rectangle { horizontal-stretch: 1; }
-        }
-        HorizontalLayout {
-            FlatButton {
-                text: "[SAVE SYNC SETTING]";
-                clicked => { root.save(); }
-            }
-            Rectangle { horizontal-stretch: 1; }
-        }
 
-        SectionHeader { text: "SYNC BETWEEN DEVICES"; }
-        HorizontalLayout {
-            spacing: 12px;
-            Label { text: "Sync mode"; width: 130px; color: Theme.muted; }
-            FlatCombo {
-                width: 350px;
-                enabled: !root.cloud-syncing;
-                model: root.sync-modes;
-                current-index <=> root.sync-mode-index;
-                selected(i) => { root.change-sync-mode(i); }
-            }
-            Label { text: "This device: " + root.this-device; color: Theme.muted; }
-            Rectangle { horizontal-stretch: 1; }
-        }
-        if !root.cloud-on: FlatButton {
-            text: "[CONNECT NEXTCLOUD]";
-            clicked => { root.connect-nextcloud(); }
-        }
-        if root.cloud-on: VerticalLayout {
-            Label { text: root.cloud-account; }
-            Label {
-                text: root.cloud-status;
-                color: root.cloud-error ? Theme.warning : Theme.muted;
-                wrap: word-wrap;
-            }
-            HorizontalLayout {
-                FlatButton {
-                    text: "[SYNC NOW]";
-                    enabled: !root.cloud-syncing;
-                    clicked => { root.cloud-sync-now(); }
+            GlassTile {
+                TileHeader {
+                    title: "Sync";
+                    subtitle: "How often Finance fetches from SimpleFIN";
+                    GlassCombo {
+                        width: 220px;
+                        model: ["Off", "Every hour", "Every 6 hours", "Every 12 hours", "Every 24 hours"];
+                        current-index <=> root.interval-index;
+                    }
+                    GlassButton {
+                        active: true;
+                        text: "Save sync setting";
+                        clicked => { root.save(); }
+                    }
                 }
-                FlatButton {
-                    text: "[CHANGE FOLDER]";
-                    enabled: !root.cloud-syncing;
-                    clicked => { root.change-cloud-folder(); }
-                }
-                FlatButton {
-                    text: "[STOP SYNCING]";
-                    enabled: !root.cloud-syncing;
-                    clicked => { root.stop-cloud-sync(); }
-                }
-                Rectangle { horizontal-stretch: 1; }
             }
-        }
 
-        SectionHeader { text: "DATA"; }
-        Label {
-            text: root.data-dir;
-            color: Theme.muted;
-        }
-        Label {
-            text: "The SimpleFIN access key lives in the OS keychain, not in this folder.";
-            color: Theme.muted;
-            wrap: word-wrap;
-        }
-        HorizontalLayout {
-            FlatButton {
-                text: "[OPEN DATA FOLDER]";
-                clicked => { root.open-data-folder(); }
-            }
-            FlatButton {
-                text: "[EXPORT CSV]";
-                clicked => { root.export-csv(); }
-            }
-            Rectangle { horizontal-stretch: 1; }
-        }
-
-        SectionHeader { text: "MOVE TO ANOTHER COMPUTER"; }
-        Label {
-            text: "Export one encrypted file with everything: accounts, transactions, categories, rules, balance history, and your SimpleFIN connection. On the other computer, open Finance, pick the file with [IMPORT BACKUP], and enter the same passphrase.";
-            color: Theme.muted;
-            wrap: word-wrap;
-        }
-        HorizontalLayout {
-            spacing: 12px;
-            Label {
-                text: "Passphrase";
-                width: 130px;
-                color: Theme.muted;
-            }
-            FlatField {
-                text <=> root.backup-passphrase;
-                input-type: InputType.password;
-                placeholder: "at least 8 characters; needed again to import";
-            }
-        }
-        HorizontalLayout {
-            spacing: 4px;
-            FlatButton {
-                text: (root.include-connection ? "[x]" : "[ ]") + " Include SimpleFIN connection";
-                text-alignment: left;
-                clicked => { root.include-connection = !root.include-connection; }
-            }
-            Rectangle { horizontal-stretch: 1; }
-            FlatButton {
-                text: "[EXPORT BACKUP]";
-                clicked => { root.export-backup(); }
-            }
-            FlatButton {
-                text: "[IMPORT BACKUP]";
-                enabled: !root.busy;
-                clicked => { root.import-backup(); }
-            }
-        }
-        SectionHeader { text: "RESET APP"; }
-        Label {
-            text: "Deletes all accounts, transactions, categories, rules, settings, and import backups on this computer, and removes the SimpleFIN connection. Finance then starts over at the welcome screen. Your banks and SimpleFIN Bridge account are not affected.";
-            color: Theme.muted;
-            wrap: word-wrap;
-        }
-        HorizontalLayout {
-            spacing: 4px;
-            FlatButton {
-                text: root.confirm-reset ? "[YES, DELETE ALL DATA]" : "[RESET APP]";
-                color: root.confirm-reset ? Theme.error : Theme.text;
-                enabled: !root.busy;
-                clicked => { root.reset-app(); }
-            }
-            if root.confirm-reset: FlatButton {
-                text: "[CANCEL]";
-                clicked => { root.cancel-reset(); }
-            }
-            Rectangle { horizontal-stretch: 1; }
-        }
-
-        if root.import-pending != "": VerticalLayout {
-            spacing: 4px;
-            Label {
-                text: "Importing " + root.import-pending + " replaces ALL data on this computer. A copy of the current data is saved first.";
-                color: Theme.warning;
-                wrap: word-wrap;
-            }
-            HorizontalLayout {
-                spacing: 4px;
-                FlatButton {
-                    text: "[CONFIRM IMPORT]";
-                    color: Theme.warning;
-                    enabled: !root.busy;
-                    clicked => { root.confirm-import(); }
+            GlassTile {
+                TileHeader {
+                    title: "Sync between devices";
+                    subtitle: "This device: " + root.this-device;
+                    GlassCombo {
+                        width: 350px;
+                        enabled: !root.cloud-syncing;
+                        model: root.sync-modes;
+                        current-index <=> root.sync-mode-index;
+                        selected(i) => { root.change-sync-mode(i); }
+                    }
                 }
-                FlatButton {
-                    text: "[CANCEL]";
-                    clicked => { root.cancel-import(); }
+                if !root.cloud-on: HorizontalLayout {
+                    GlassButton {
+                        active: true;
+                        text: "Connect Nextcloud";
+                        clicked => { root.connect-nextcloud(); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
                 }
-                Rectangle { horizontal-stretch: 1; }
+                if root.cloud-on: VerticalLayout {
+                    spacing: 10px;
+                    VerticalLayout {
+                        spacing: 2px;
+                        Label {
+                            text: root.cloud-account;
+                            font-size: Theme.control-size;
+                        }
+                        Hint {
+                            text: root.cloud-status;
+                            color: root.cloud-error ? Theme.warning : Theme.muted;
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        GlassButton {
+                            active: true;
+                            text: "Sync now";
+                            enabled: !root.cloud-syncing;
+                            clicked => { root.cloud-sync-now(); }
+                        }
+                        GlassButton {
+                            text: "Change folder";
+                            enabled: !root.cloud-syncing;
+                            clicked => { root.change-cloud-folder(); }
+                        }
+                        GlassButton {
+                            text: "Stop syncing";
+                            enabled: !root.cloud-syncing;
+                            clicked => { root.stop-cloud-sync(); }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                }
+            }
+
+            GlassTile {
+                TileHeader {
+                    title: "Data";
+                    subtitle: root.data-dir;
+                    GlassButton {
+                        text: "Open data folder";
+                        clicked => { root.open-data-folder(); }
+                    }
+                    GlassButton {
+                        text: "Export CSV";
+                        clicked => { root.export-csv(); }
+                    }
+                }
+                Hint {
+                    text: "The SimpleFIN access key lives in the OS keychain, not in this folder.";
+                }
+            }
+
+            GlassTile {
+                TileHeader { title: "Move to another computer"; }
+                Hint {
+                    text: "Export one encrypted file with everything: accounts, transactions, categories, rules, balance history, and your SimpleFIN connection. On the other computer, open Finance, pick the file with Import backup, and enter the same passphrase.";
+                }
+                GlassField {
+                    text <=> root.backup-passphrase;
+                    input-type: InputType.password;
+                    placeholder: "Passphrase · at least 8 characters; needed again to import";
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    GlassButton {
+                        active: root.include-connection;
+                        text: "Include SimpleFIN connection";
+                        clicked => { root.include-connection = !root.include-connection; }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    GlassButton {
+                        text: "Export backup";
+                        clicked => { root.export-backup(); }
+                    }
+                    GlassButton {
+                        text: "Import backup";
+                        enabled: !root.busy;
+                        clicked => { root.import-backup(); }
+                    }
+                }
+                if root.import-pending != "": VerticalLayout {
+                    spacing: 10px;
+                    Hint {
+                        text: "Importing " + root.import-pending + " replaces ALL data on this computer. A copy of the current data is saved first.";
+                        color: Theme.warning;
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        GlassButton {
+                            text: "Confirm import";
+                            color: Theme.warning;
+                            enabled: !root.busy;
+                            clicked => { root.confirm-import(); }
+                        }
+                        GlassButton {
+                            text: "Cancel";
+                            clicked => { root.cancel-import(); }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                }
+            }
+
+            GlassTile {
+                TileHeader { title: "Reset app"; }
+                Hint {
+                    text: "Deletes all accounts, transactions, categories, rules, settings, and import backups on this computer, and removes the SimpleFIN connection. Finance then starts over at the welcome screen. Your banks and SimpleFIN Bridge account are not affected.";
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    GlassButton {
+                        text: root.confirm-reset ? "Yes, delete all data" : "Reset app";
+                        color: root.confirm-reset ? Theme.error : Theme.text;
+                        enabled: !root.busy;
+                        clicked => { root.reset-app(); }
+                    }
+                    if root.confirm-reset: GlassButton {
+                        text: "Cancel";
+                        clicked => { root.cancel-reset(); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
             }
         }
-    }
     }
 }

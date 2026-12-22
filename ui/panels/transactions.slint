@@ -2,41 +2,50 @@ import { ListView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { TxnRow } from "../types.slint";
 import { Label, SectionHeader } from "../components/label.slint";
-import { FlatButton } from "../components/flat-button.slint";
-import { FlatField } from "../components/flat-field.slint";
-import { FlatCombo } from "../components/flat-combo.slint";
+import { GlassButton } from "../components/glass-button.slint";
+import { GlassField } from "../components/glass-field.slint";
+import { GlassCombo } from "../components/glass-combo.slint";
+import { GlassTile } from "../components/glass-tile.slint";
 
 component TxnLine {
     in property <TxnRow> line;
     callback pick-category(string);
 
-    height: 32px;
+    height: 30px;
     Rectangle {
-        background: touch.has-hover ? Theme.surface : transparent;
+        border-radius: Theme.row-radius;
+        background: touch.has-hover ? Theme.tile-hover : transparent;
     }
     touch := TouchArea {}
     HorizontalLayout {
         spacing: 12px;
+        padding: 2px;
+        padding-left: 12px;
+        padding-right: 12px;
         Label {
             text: root.line.date;
-            width: 92px;
+            width: 70px;
             color: Theme.muted;
+            font-size: Theme.control-size;
         }
         Label {
             text: (root.line.pending ? "· " : "") + root.line.name;
             horizontal-stretch: 1;
             color: root.line.pending ? Theme.muted : Theme.text;
+            font-size: Theme.control-size;
         }
         Label {
             text: root.line.account;
             width: 170px;
             color: Theme.muted;
+            font-size: Theme.control-size;
         }
-        FlatButton {
-            compact: true;
+        // `list-row` for its left-aligned text.
+        GlassButton {
+            small: true;
+            list-row: true;
             width: 190px;
             text: root.line.category;
-            text-alignment: left;
             color: root.line.uncategorized ? Theme.warning : Theme.text;
             clicked => { root.pick-category(root.line.id); }
         }
@@ -45,6 +54,7 @@ component TxnLine {
             width: 110px;
             horizontal-alignment: right;
             color: root.line.transfer ? Theme.muted : root.line.inflow ? Theme.success : Theme.text;
+            font-size: Theme.control-size;
         }
     }
 }
@@ -68,100 +78,115 @@ export component TransactionsPanel {
     callback learn-dismiss();
 
     VerticalLayout {
-        spacing: 8px;
-        HorizontalLayout {
-            spacing: 8px;
-            FlatField {
-                placeholder: "Search description, category, notes";
-                text <=> root.search;
-                edited => { root.filters-changed(); }
-            }
-            FlatCombo {
-                width: 170px;
-                model: root.account-names;
-                current-index <=> root.account-filter;
-                selected => { root.filters-changed(); }
-            }
-            FlatCombo {
-                width: 170px;
-                model: root.category-filter-names;
-                current-index <=> root.category-filter;
-                selected => { root.filters-changed(); }
-            }
-            FlatButton {
-                text: "[<]";
-                clicked => { root.month-prev(); }
-            }
-            Label {
-                text: root.month-label;
-                width: 140px;
-                horizontal-alignment: center;
-            }
-            FlatButton {
-                text: "[>]";
-                clicked => { root.month-next(); }
+        spacing: 10px;
+        GlassTile {
+            HorizontalLayout {
+                spacing: 8px;
+                GlassField {
+                    placeholder: "Search description, category, notes";
+                    text <=> root.search;
+                    edited => { root.filters-changed(); }
+                }
+                GlassCombo {
+                    width: 170px;
+                    model: root.account-names;
+                    current-index <=> root.account-filter;
+                    selected => { root.filters-changed(); }
+                }
+                GlassCombo {
+                    width: 170px;
+                    model: root.category-filter-names;
+                    current-index <=> root.category-filter;
+                    selected => { root.filters-changed(); }
+                }
+                HorizontalLayout {
+                    padding-top: 1px;
+                    padding-bottom: 1px;
+                    GlassButton {
+                        flat: true;
+                        text: "‹";
+                        clicked => { root.month-prev(); }
+                    }
+                    Label {
+                        text: root.month-label;
+                        width: 116px;
+                        horizontal-alignment: center;
+                        font-size: Theme.control-size;
+                    }
+                    GlassButton {
+                        flat: true;
+                        text: "›";
+                        clicked => { root.month-next(); }
+                    }
+                }
             }
         }
 
-        if root.learn-visible: HorizontalLayout {
-            spacing: 4px;
-            FlatButton {
-                text: root.learn-text;
-                color: Theme.success;
-                text-alignment: left;
-                clicked => { root.learn-accept(); }
+        if root.learn-visible: GlassTile {
+            HorizontalLayout {
+                spacing: 8px;
+                GlassButton {
+                    active: true;
+                    text: root.learn-text;
+                    clicked => { root.learn-accept(); }
+                }
+                GlassButton {
+                    text: "Just this one";
+                    clicked => { root.learn-dismiss(); }
+                }
+                Rectangle { horizontal-stretch: 1; }
             }
-            FlatButton {
-                text: "[JUST THIS ONE]";
-                clicked => { root.learn-dismiss(); }
-            }
-            Rectangle { horizontal-stretch: 1; }
         }
 
-        HorizontalLayout {
-            spacing: 12px;
-            SectionHeader {
-                text: "DATE";
-                width: 92px;
-            }
-            SectionHeader {
-                text: "DESCRIPTION";
-                horizontal-stretch: 1;
-            }
-            SectionHeader {
-                text: "ACCOUNT";
-                width: 170px;
-            }
-            SectionHeader {
-                text: "CATEGORY";
-                width: 190px;
-            }
-            SectionHeader {
-                text: "AMOUNT";
-                width: 110px;
-                horizontal-alignment: right;
-            }
-        }
-        Rectangle {
-            height: 1px;
-            background: Theme.border;
-        }
-
-        if root.rows.length == 0: Label {
-            text: "No transactions match.";
-            color: Theme.muted;
-        }
-        ListView {
+        GlassTile {
             vertical-stretch: 1;
-            for row in root.rows: TxnLine {
-                line: row;
-                pick-category(id) => { root.pick-category(id); }
+            spacing: 6px;
+            HorizontalLayout {
+                spacing: 12px;
+                padding-left: 12px;
+                padding-right: 12px;
+                SectionHeader {
+                    text: "Date";
+                    width: 70px;
+                }
+                SectionHeader {
+                    text: "Description";
+                    horizontal-stretch: 1;
+                }
+                SectionHeader {
+                    text: "Account";
+                    width: 170px;
+                }
+                // Inset to line up with the text of the category buttons.
+                HorizontalLayout {
+                    width: 190px;
+                    padding-left: 12px;
+                    SectionHeader { text: "Category"; }
+                }
+                SectionHeader {
+                    text: "Amount";
+                    width: 110px;
+                    horizontal-alignment: right;
+                }
             }
-        }
-        Label {
-            text: root.footer;
-            color: Theme.muted;
-            font-size: Theme.small-size;
+            Rectangle {
+                height: 1px;
+                background: Theme.tile-border;
+            }
+
+            if root.rows.length == 0: Label {
+                text: "No transactions match.";
+                color: Theme.muted;
+                font-size: Theme.control-size;
+            }
+            ListView {
+                vertical-stretch: 1;
+                for row in root.rows: TxnLine {
+                    line: row;
+                    pick-category(id) => { root.pick-category(id); }
+                }
+            }
+            SectionHeader { text: root.footer; }
         }
     }
 }
