@@ -1,7 +1,7 @@
 # Build from a local checkout: cd packaging/arch && makepkg -si
 pkgname=finance-app
-pkgver=0.3.0
-pkgrel=2
+pkgver=0.3.1
+pkgrel=1
 pkgdesc="Balances, spending, and automatic transaction categorization"
 arch=('x86_64')
 license=('unknown')

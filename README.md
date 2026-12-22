@@ -9,7 +9,7 @@ Also available for [Windows](https://github.com/maxgreene123/finance-app-windows
 1. On [SimpleFIN Bridge](https://bridge.simplefin.org) ($1.50/month), add your banks and create an app connection. Copy the **setup token**.
 2. Open Finance, paste the token, and click **Connect**.
 
-The Bridge refreshes about once a day. The first sync fetches the last 45 days. For older history, import OFX, QFX, or CSV files in `[ACCOUNTS]`. When a bank needs a new sign-in, click **Fix**.
+The Bridge refreshes about once a day. The first sync fetches the last 44 days. For older history, import OFX, QFX, or CSV files in `[ACCOUNTS]`. When a bank needs a new sign-in, click **Fix**.
 
 ## Categories
 

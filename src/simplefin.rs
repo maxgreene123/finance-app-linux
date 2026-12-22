@@ -14,8 +14,9 @@ use serde_json::Value;
 use crate::model::{Cents, parse_money};
 use crate::secrets;
 
-/// The Bridge hard-caps requests at 90 days and recommends 45 or fewer.
-pub const MAX_WINDOW_DAYS: i64 = 45;
+/// The Bridge hard-caps requests at 90 days and warns above 45. A request
+/// starts at midnight, so 45 whole days back would be over by the time of day.
+pub const MAX_WINDOW_DAYS: i64 = 44;
 pub const BRIDGE_URL: &str = "https://bridge.simplefin.org/";
 
 #[derive(Debug, Clone, Default, Deserialize)]

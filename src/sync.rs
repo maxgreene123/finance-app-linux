@@ -700,7 +700,7 @@ mod tests {
         let conn = db::open_in_memory().unwrap();
         assert_eq!(
             window_start(&conn, d(17)).unwrap(),
-            d(17) - Duration::days(45)
+            d(17) - Duration::days(simplefin::MAX_WINDOW_DAYS)
         );
         db::meta_set(&conn, "last_sync", "2026-11-10T12:00:00+00:00").unwrap();
         assert_eq!(window_start(&conn, d(17)).unwrap(), d(3));
@@ -712,12 +712,12 @@ mod tests {
         db::upsert_item(&conn, "b", None, "B").unwrap();
         assert_eq!(
             window_start(&conn, d(17)).unwrap(),
-            d(17) - Duration::days(45)
+            d(17) - Duration::days(simplefin::MAX_WINDOW_DAYS)
         );
         set_item_syncs(&conn, "2026-01-01T12:00:00+00:00");
         assert_eq!(
             window_start(&conn, d(17)).unwrap(),
-            d(17) - Duration::days(45)
+            d(17) - Duration::days(simplefin::MAX_WINDOW_DAYS)
         );
     }
 
@@ -934,7 +934,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             window_start(&conn, d(17)).unwrap(),
-            d(17) - Duration::days(45)
+            d(17) - Duration::days(simplefin::MAX_WINDOW_DAYS)
         );
     }
 
