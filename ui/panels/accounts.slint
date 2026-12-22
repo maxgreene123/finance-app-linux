@@ -47,7 +47,7 @@ component AccountLine {
         Label {
             text: root.line.label;
             horizontal-stretch: 1;
-            color: root.line.hidden ? Theme.border : Theme.text;
+            color: root.line.hidden ? Theme.faint : Theme.text;
             font-size: Theme.control-size;
         }
         Label {
@@ -60,7 +60,7 @@ component AccountLine {
             text: root.line.balance;
             width: 130px;
             horizontal-alignment: right;
-            color: root.line.hidden ? Theme.border : root.line.negative ? Theme.error : Theme.text;
+            color: root.line.hidden ? Theme.faint : root.line.negative ? Theme.error : Theme.text;
             font-size: Theme.control-size;
         }
         HorizontalLayout {
