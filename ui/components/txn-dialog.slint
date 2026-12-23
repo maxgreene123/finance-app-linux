@@ -9,6 +9,7 @@ component Detail inherits HorizontalLayout {
     in property <string> name;
     in property <string> value;
     in property <color> color: Theme.text;
+    in property <length> max-value-height: 1000px;
 
     spacing: 12px;
     Label {
@@ -25,6 +26,7 @@ component Detail inherits HorizontalLayout {
         horizontal-stretch: 1;
         wrap: word-wrap;
         vertical-alignment: top;
+        height: min(self.preferred-height, root.max-value-height);
     }
 }
 
@@ -57,7 +59,7 @@ export component TxnDialog inherits PickerDialog {
         Detail { name: "Date"; value: root.txn.date; }
         Detail { name: "Account"; value: root.txn.account; }
         Detail { name: "Bank"; value: root.txn.bank; }
-        Detail { name: "Bank's text"; value: root.txn.description; }
+        Detail { name: "Bank's text"; value: root.txn.description; max-value-height: max(48px, root.height - 490px); }
         Detail { name: "Status"; value: root.txn.status; }
         if root.txn.transfer != "": Detail { name: "Transfer"; value: root.txn.transfer; }
         HorizontalLayout {

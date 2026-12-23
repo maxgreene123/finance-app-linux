@@ -114,10 +114,32 @@ fn configure(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Makes the open database like new and deletes the backups. The file stays: another open
+/// copy of the app would go on writing to a deleted one, and lose it all.
+pub fn reset(conn: &mut Connection, dir: &Path, include_legacy: bool) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let blank = tempfile::NamedTempFile::new_in(dir)?;
+    migrate(&Connection::open(blank.path())?)?;
+    conn.restore(
+        rusqlite::MAIN_DB,
+        blank.path(),
+        None::<fn(rusqlite::backup::Progress)>,
+    )
+    .context("emptying the database")?;
+    // Leaves nothing of the old data in the files. Another copy can be reading them.
+    let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+    wipe(dir, include_legacy, true)?;
+    Ok(())
+}
+
 /// Deletes the database, its WAL/SHM files, and `backups/` in `dir` (and the
 /// pre-0.1 folder with `include_legacy`). Other files stay. Close connections
 /// first. Returns what was removed.
 pub fn wipe_files(dir: &Path, include_legacy: bool) -> Result<Vec<PathBuf>> {
+    wipe(dir, include_legacy, false)
+}
+
+fn wipe(dir: &Path, include_legacy: bool, keep_database: bool) -> Result<Vec<PathBuf>> {
     let mut dirs = vec![dir.to_path_buf()];
     if include_legacy
         && custom_data_dir().is_none()
@@ -129,7 +151,7 @@ pub fn wipe_files(dir: &Path, include_legacy: bool) -> Result<Vec<PathBuf>> {
     for d in &dirs {
         for name in ["finance.db", "finance.db-wal", "finance.db-shm"] {
             let p = d.join(name);
-            if p.exists() {
+            if p.exists() && !(keep_database && d == dir) {
                 std::fs::remove_file(&p).with_context(|| format!("deleting {}", p.display()))?;
                 removed.push(p);
             }
@@ -693,10 +715,12 @@ pub fn list_txns(conn: &Connection, f: &TxnFilter) -> Result<Vec<TxnListRow>> {
 fn matches_search(r: &TxnListRow, search: &str) -> bool {
     let t = &r.txn;
     let has = |text: &str| text.to_lowercase().contains(search);
+    // As the list shows it.
+    let uncategorized = String::from("Uncategorized");
     [
         Some(&t.name),
         t.merchant_name.as_ref(),
-        r.category_name.as_ref(),
+        r.category_name.as_ref().or(Some(&uncategorized)),
         t.notes.as_ref(),
     ]
     .into_iter()
@@ -895,6 +919,27 @@ mod tests {
         let fresh = open(&db_path(&dir)).unwrap();
         assert!(accounts(&fresh).unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_reset_reaches_another_open_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_path(dir.path());
+        let mut one = open(&path).unwrap();
+        upsert_account(&one, &sample_account("a1", "depository", 1)).unwrap();
+        std::fs::create_dir_all(dir.path().join("backups")).unwrap();
+        let other = open(&path).unwrap();
+        assert_eq!(accounts(&other).unwrap().len(), 1);
+
+        reset(&mut one, dir.path(), false).unwrap();
+        assert!(!dir.path().join("backups").exists());
+        assert!(accounts(&other).unwrap().is_empty());
+        assert_eq!(categories(&one).unwrap().len(), DEFAULT_CATEGORIES.len());
+        // What the other copy saves next is in the file that the next start opens.
+        upsert_account(&other, &sample_account("a2", "depository", 1)).unwrap();
+        assert_eq!(accounts(&one).unwrap().len(), 1);
+        drop((one, other));
+        assert_eq!(accounts(&open(&path).unwrap()).unwrap().len(), 1);
     }
 
     #[test]
@@ -1125,6 +1170,8 @@ mod tests {
         for text in ["trader joes", "Joe's #552", "grocer", "émile"] {
             assert_eq!(found(&conn, text), ["t1"], "{text}");
         }
+        upsert_txn(&conn, &sample_txn("t2", "a1", "2026-11-02", "SHOP", -100)).unwrap();
+        assert_eq!(found(&conn, "uncategorized"), ["t2"]);
         let f = TxnFilter {
             search: Some("trader".into()),
             limit: Some(0),

@@ -5,10 +5,12 @@
 //!
 //! Blocking: call from a background thread.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
+use chrono::{DateTime, Utc};
 use regex::Regex;
 use reqwest::blocking::{Client, RequestBuilder, Response};
 use reqwest::{Method, StatusCode, Url};
@@ -50,6 +52,7 @@ pub struct Nextcloud {
     pub account: NextcloudAccount,
     password: String,
     client: Client,
+    clock_ahead: Arc<AtomicI64>,
 }
 
 /// Nextcloud names the app password after the user agent. Without a cookie
@@ -67,10 +70,16 @@ impl Nextcloud {
             account,
             password,
             client: client()?,
+            clock_ahead: Arc::default(),
         })
     }
 
-    /// The other devices' sync files. A missing folder is created and read as empty.
+    /// Seconds this computer's clock is ahead of the server's, by the last `read`.
+    pub fn clock_ahead(&self) -> i64 {
+        self.clock_ahead.load(Ordering::SeqCst)
+    }
+
+    /// The sync files except the one of `device`; empty reads all. A missing folder is created and read as empty.
     pub fn read(&self, device: &str, create_missing: bool) -> Result<Vec<SyncFile>> {
         let mut files = Vec::new();
         for name in self.list(create_missing)? {
@@ -156,6 +165,15 @@ impl Nextcloud {
                 .header("Content-Type", "application/xml; charset=utf-8")
                 .body(body),
         )?;
+        let date = reply.headers().get(reqwest::header::DATE);
+        if let Some(Ok(date)) =
+            date.and_then(|d| Some(DateTime::parse_from_rfc2822(d.to_str().ok()?)))
+        {
+            // The header has whole seconds, and the reply takes a moment.
+            let ahead = (Utc::now() - date.to_utc()).num_seconds();
+            let ahead = if ahead.abs() < 5 { 0 } else { ahead };
+            self.clock_ahead.store(ahead, Ordering::SeqCst);
+        }
         match reply.status().as_u16() {
             207 => Ok(href_names(&reply.text()?)),
             404 if create_missing => {
@@ -231,13 +249,18 @@ impl Nextcloud {
 const NOT_NEXTCLOUD: &str = "That address doesn't answer like a Nextcloud server.";
 
 fn network(e: reqwest::Error) -> anyhow::Error {
+    anyhow!("Network error: {}", reason(e))
+}
+
+/// The error with its causes, which its own text leaves out.
+pub(crate) fn reason(e: reqwest::Error) -> String {
     let mut msg = e.to_string();
     let mut source = std::error::Error::source(&e);
     while let Some(s) = source {
         msg = format!("{msg}: {s}");
         source = s.source();
     }
-    anyhow!("Network error: {msg}")
+    msg
 }
 
 fn check(reply: Response) -> Result<Response> {

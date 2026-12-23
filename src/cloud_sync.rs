@@ -114,6 +114,9 @@ pub struct Config {
     pub database: Option<String>,
     #[serde(default)]
     pub state: State,
+    /// Seconds this computer's clock is ahead of the server's.
+    #[serde(default)]
+    pub clock_ahead: i64,
 }
 
 impl Default for Config {
@@ -132,7 +135,14 @@ impl Config {
             last_sync: None,
             database: None,
             state: State::default(),
+            clock_ahead: 0,
         }
+    }
+
+    /// The time by the server's clock, which all devices share. By a clock that runs fast,
+    /// a choice would beat later ones made on the other devices.
+    fn now(&self) -> f64 {
+        now_seconds() - self.clock_ahead as f64
     }
 
     pub fn path(data_dir: &Path) -> PathBuf {
@@ -321,6 +331,17 @@ pub fn merge(
     differences(&state.entries, local)
 }
 
+/// The first sync after connecting finds values here without their times. One that a device
+/// has published, such as this one before it stopped syncing, was made back then: as an edit
+/// made now, it would undo what the others changed since.
+fn take_known_times(state: &mut State, local: &BTreeMap<String, String>, files: &[SyncFile]) {
+    for file in files.iter().filter(|f| f.version == 1) {
+        let mut known = file.entries.clone();
+        known.retain(|key, entry| entry.value.as_ref() == local.get(key));
+        merge_entries(&mut state.entries, &known);
+    }
+}
+
 fn merge_entries(entries: &mut BTreeMap<String, Entry>, incoming: &BTreeMap<String, Entry>) {
     for (key, entry) in incoming {
         if entries.get(key).is_none_or(|old| entry.is_newer_than(old)) {
@@ -484,7 +505,7 @@ pub fn apply(conn: &Connection, changes: &Changes) -> Result<()> {
 pub fn record_edits(conn: &Connection, config: &mut Config, data_dir: &Path) -> Result<()> {
     if config.nextcloud.is_some() && config.mode == SyncMode::TwoWay {
         let before = (config.database.clone(), config.state.observed.clone());
-        record_at(conn, config, now_seconds())?;
+        record_at(conn, config, config.now())?;
         if before != (config.database.clone(), config.state.observed.clone()) {
             config.save(data_dir)?;
         }
@@ -544,17 +565,25 @@ fn keep_moved_choices(
 /// One merge against the other devices' files: records local changes, applies
 /// remote ones, and returns this device's file to upload and whether the
 /// database changed. Calls `save` before changing the database, so after a
-/// crash the applied values aren't taken for local edits.
+/// crash the applied values aren't taken for local edits. On the first sync after
+/// connecting, `remote` has this device's own older file too.
 pub fn sync_with(
     conn: &Connection,
     config: &mut Config,
     remote: &[SyncFile],
     save: impl Fn(&Config) -> Result<()>,
 ) -> Result<(Option<SyncFile>, bool)> {
+    if config.mode == SyncMode::ChooseSource {
+        return Ok((None, false));
+    }
+    // Also before a download: two-way sync can be turned on later.
+    if config.database.is_none() {
+        take_known_times(&mut config.state, &snapshot(conn)?, remote);
+    }
     if config.mode != SyncMode::TwoWay {
         return Ok((None, download(conn, config, remote, save)?));
     }
-    let now = now_seconds();
+    let now = config.now();
     let local = record_at(conn, config, now)?;
     let mut changes = merge(&mut config.state, &local, remote, &config.device, now);
     drop_blocked(conn, &local, &mut changes)?;
@@ -573,7 +602,6 @@ fn download(
     remote: &[SyncFile],
     save: impl Fn(&Config) -> Result<()>,
 ) -> Result<bool> {
-    check_database(conn, config)?;
     let files = remote
         .iter()
         .filter(|file| file.version == 1 && file.device != config.device);
@@ -583,6 +611,13 @@ fn download(
             for file in files {
                 merge_entries(&mut entries, &file.entries);
             }
+            // This device may have shared a newer choice that the others haven't read yet.
+            for (key, entry) in &mut entries {
+                let known = config.state.entries.get(key);
+                if let Some(known) = known.filter(|known| known.is_newer_than(entry)) {
+                    *entry = known.clone();
+                }
+            }
         }
         SyncMode::DownloadFrom(id) => {
             let file = files
@@ -591,9 +626,9 @@ fn download(
                 .context("Selected device has no sync file in this folder.")?;
             entries = file.entries.clone();
         }
-        SyncMode::ChooseSource => return Ok(false),
-        SyncMode::TwoWay => bail!("expected a download source"),
+        SyncMode::ChooseSource | SyncMode::TwoWay => bail!("expected a download source"),
     }
+    check_database(conn, config)?;
     let local = snapshot(conn)?;
     let mut changes = differences(&entries, &local);
     drop_blocked(conn, &local, &mut changes)?;
@@ -1065,6 +1100,105 @@ mod tests {
             assert!(sync_with(&conn, &mut config, &files).unwrap().1);
             assert_eq!(snapshot(&conn).unwrap(), map(&[("txn:t1", "Dining")]));
             assert_eq!(config.state.entries["txn:t1"].time, 5.0);
+        }
+    }
+
+    #[test]
+    fn joining_again_keeps_what_the_others_changed_since() {
+        let conn = db::open_in_memory().unwrap();
+        for id in ["changed", "cleared", "edited", "new"] {
+            add_txn(&conn, id);
+        }
+        for id in ["changed", "cleared", "edited"] {
+            choose(&conn, id, "Travel");
+        }
+        let mut config = Config::for_device("A".into());
+        record_at(&conn, &mut config, 1000.0).unwrap();
+        let own = SyncFile::new("A", config.state.entries.clone());
+
+        // Stopped. Both devices change something, then this one connects again.
+        choose(&conn, "edited", "Pets");
+        choose(&conn, "new", "Gas");
+        let changes = [
+            ("txn:changed", Some("Dining"), 2000.0),
+            ("txn:cleared", None, 2000.0),
+            ("txn:edited", Some("Home"), 2000.0),
+        ];
+        let files = [own, peer(&changes)];
+        let mut config = Config::for_device("A".into());
+        sync_with(&conn, &mut config, &files).unwrap();
+        let expected = map(&[
+            ("txn:changed", "Dining"),
+            ("txn:edited", "Pets"),
+            ("txn:new", "Gas"),
+        ]);
+        assert_eq!(snapshot(&conn).unwrap(), expected);
+    }
+
+    #[test]
+    fn choice_made_with_a_fast_clock_loses_to_a_later_one() {
+        let conn = db::open_in_memory().unwrap();
+        add_txn(&conn, "t1");
+        choose(&conn, "t1", "Travel");
+        let mut config = Config::for_device("A".into());
+        // As if this clock showed an hour more than the server's.
+        config.clock_ahead = 3600;
+        let later = peer(&[("txn:t1", Some("Dining"), now_seconds() - 1800.0)]);
+        sync_with(&conn, &mut config, &[later]).unwrap();
+        assert_eq!(snapshot(&conn).unwrap(), map(&[("txn:t1", "Dining")]));
+    }
+
+    #[test]
+    fn download_only_keeps_an_own_choice_the_others_have_not_read() {
+        let conn = db::open_in_memory().unwrap();
+        add_txn(&conn, "t1");
+        add_txn(&conn, "t2");
+        choose(&conn, "t1", "Home");
+        choose(&conn, "t2", "Home");
+        let mut config = Config::for_device("A".into());
+        let files = [peer(&[("txn:t1", Some("Dining"), 5.0)])];
+        sync_with(&conn, &mut config, &files).unwrap();
+        config.mode = SyncMode::DownloadAll;
+        // Only this device ever shared t2, so its later edit has nothing to give way to.
+        choose(&conn, "t2", "Gas");
+        sync_with(&conn, &mut config, &files).unwrap();
+        let expected = map(&[("txn:t1", "Home"), ("txn:t2", "Gas")]);
+        assert_eq!(snapshot(&conn).unwrap(), expected);
+    }
+
+    #[test]
+    fn joining_again_in_another_mode_first_keeps_what_the_others_changed_since() {
+        for first in [
+            SyncMode::ChooseSource,
+            SyncMode::DownloadFrom("C".into()),
+            SyncMode::DownloadFrom("no file yet".into()),
+            SyncMode::DownloadAll,
+        ] {
+            let conn = db::open_in_memory().unwrap();
+            add_txn(&conn, "t1");
+            choose(&conn, "t1", "Travel");
+            let mut config = Config::for_device("A".into());
+            record_at(&conn, &mut config, 1000.0).unwrap();
+            let own = SyncFile::new("A", config.state.entries.clone());
+            let files = [
+                own,
+                peer(&[("txn:t1", Some("Dining"), 2000.0)]),
+                SyncFile::new("C", BTreeMap::new()),
+            ];
+
+            let mut config = Config::for_device("A".into());
+            config.mode = first.clone();
+            let _ = sync_with(&conn, &mut config, &files);
+            config.mode = SyncMode::TwoWay;
+            // The app reads its own file only until it has joined.
+            let read = if config.database.is_none() {
+                &files[..]
+            } else {
+                &files[1..]
+            };
+            sync_with(&conn, &mut config, read).unwrap();
+            let expected = map(&[("txn:t1", "Dining")]);
+            assert_eq!(snapshot(&conn).unwrap(), expected, "{first:?}");
         }
     }
 

@@ -264,6 +264,22 @@ pub fn run(conn: Connection, db_path: PathBuf, data_dir: PathBuf) -> Result<()> 
     Ok(hidden?)
 }
 
+/// A window with the reason the app can't start. Without one, a start from the launcher
+/// would do nothing at all.
+pub fn show_start_problem(problem: &str, data_dir: &Path) -> Result<()> {
+    let ui = StartProblem::new()?;
+    ui.set_problem(s(problem));
+    ui.set_folder(s(data_dir.display().to_string()));
+    let dir = data_dir.to_path_buf();
+    ui.on_open_folder(move || {
+        let _ = reveal_in_file_manager(&dir);
+    });
+    ui.on_quit(|| {
+        let _ = slint::quit_event_loop();
+    });
+    Ok(ui.run()?)
+}
+
 /// Applies the desktop theme now, then again within a second of a change, for
 /// as long as the returned timer lives.
 fn follow_system_theme(ui: &AppWindow) -> slint::Timer {
@@ -735,15 +751,22 @@ impl App {
             show_error(&ui, "Paste the setup token from SimpleFIN Bridge first.");
             return;
         }
-        ui.set_setup_token(s(""));
         let weak = self.ui.clone();
         self.spawn_job("Connecting to SimpleFIN…", move |conn| {
+            let key = || secrets::get(secrets::SIMPLEFIN_ACCESS_URL).ok().flatten();
+            let old_key = key();
             let result = sync::connect(conn, &token);
             // The key can be saved even when the first sync after it fails, and a bad
             // token leaves the old key in place.
-            let connected = matches!(secrets::get(secrets::SIMPLEFIN_ACCESS_URL), Ok(Some(_)));
+            let new_key = key();
+            let connected = new_key.is_some();
+            // Without a new key the same token can still be good.
+            let used = result.is_ok() || new_key != old_key;
             let _ = weak.upgrade_in_event_loop(move |ui| {
                 ui.set_sfin_connected(connected);
+                if used {
+                    ui.set_setup_token(s(""));
+                }
                 if connected && ui.get_panel() == "welcome" {
                     ui.set_panel(s("dash"));
                 }
@@ -895,14 +918,15 @@ impl App {
                     if ui.get_panel() == "welcome" {
                         ui.set_panel(s("dash"));
                     }
-                    show_info(
-                        &ui,
-                        format!(
-                            "Imported {}. Your previous data was saved to {}.",
-                            summary.describe(),
-                            safety.display()
-                        ),
+                    let done = format!(
+                        "Imported {}. Your previous data was saved to {}.",
+                        summary.describe(),
+                        safety.display()
                     );
+                    match &summary.connection_problem {
+                        Some(problem) => show_error(&ui, format!("{done} {problem}")),
+                        None => show_info(&ui, done),
+                    }
                 }
                 Err(e) => show_error(&ui, e),
             }
@@ -934,9 +958,13 @@ impl App {
         self.cloud_timer.stop();
         st.stop_cloud_sync();
         let result = (|| -> Result<()> {
-            // Close the database before deleting it.
+            let data_dir = st.data_dir.clone();
+            if db::reset(&mut st.conn, &data_dir, true).is_ok() {
+                return secrets::delete(secrets::SIMPLEFIN_ACCESS_URL);
+            }
+            // A damaged database can't be emptied. Close it before deleting it.
             st.conn = db::open_in_memory()?;
-            let wiped = db::wipe_files(&st.data_dir, true)
+            let wiped = db::wipe_files(&data_dir, true)
                 .and_then(|_| secrets::delete(secrets::SIMPLEFIN_ACCESS_URL));
             // Reopen even after a failure, or edits would go to the in-memory database.
             st.conn = db::open(&self.db_path)?;
@@ -975,7 +1003,13 @@ impl App {
             let result = export_csv(&app.st.borrow().conn, &path);
             report(
                 &app.ui(),
-                result.map(|n| format!("Exported {n} transactions to {}.", path.display())),
+                result.map(|n| {
+                    format!(
+                        "Exported {} to {}.",
+                        count(n, "transaction"),
+                        path.display()
+                    )
+                }),
             );
         });
     }
@@ -1199,6 +1233,10 @@ impl App {
     fn record_edits(&self) -> Result<()> {
         let mut st = self.st.borrow_mut();
         let st = &mut *st;
+        // Until the first sync has read the other files, an old choice looks like a new one.
+        if st.cloud.database.is_none() {
+            return Ok(());
+        }
         cloud_sync::record_edits(&st.conn, &mut st.cloud, &st.data_dir)
     }
 
@@ -1208,7 +1246,7 @@ impl App {
         let ui = self.ui();
         // First, so edits made offline or signed out keep their own time.
         let recorded = self.record_edits();
-        let (client, device, two_way) = {
+        let (client, skip, two_way) = {
             let mut st = self.st.borrow_mut();
             let Some(account) = st.cloud.nextcloud.clone() else {
                 return;
@@ -1221,11 +1259,12 @@ impl App {
                 Ok(client) => {
                     st.cloud_busy = true;
                     st.show_cloud(&ui);
-                    (
-                        client,
-                        st.cloud.device.clone(),
-                        st.cloud.mode == SyncMode::TwoWay,
-                    )
+                    // The first sync also reads the file this device wrote before it stopped.
+                    let skip = match st.cloud.database {
+                        Some(_) => st.cloud.device.clone(),
+                        None => String::new(),
+                    };
+                    (client, skip, st.cloud.mode == SyncMode::TwoWay)
                 }
                 Err(e) => {
                     st.cloud_error = Some(format!("{e:#}"));
@@ -1237,8 +1276,8 @@ impl App {
         let _ = slint::spawn_local(async move {
             let account = client.account.clone();
             let reader = client.clone();
-            let result = match background(move || reader.read(&device, two_way)).await {
-                Ok(remote) => match app.merge_cloud(&account, &remote) {
+            let result = match background(move || reader.read(&skip, two_way)).await {
+                Ok(remote) => match app.merge_cloud(&account, &remote, client.clock_ahead()) {
                     Ok(Some(file)) => background(move || client.write(&file)).await,
                     Ok(None) => Ok(()),
                     Err(e) => Err(e),
@@ -1254,6 +1293,7 @@ impl App {
         &self,
         account: &NextcloudAccount,
         remote: &[SyncFile],
+        clock_ahead: i64,
     ) -> Result<Option<SyncFile>> {
         let ui = self.ui();
         let mut st = self.st.borrow_mut();
@@ -1261,8 +1301,10 @@ impl App {
         if st.cloud.nextcloud.as_ref() != Some(account) {
             bail!("sync settings changed");
         }
+        st.cloud.clock_ahead = clock_ahead;
         st.peers = remote
             .iter()
+            .filter(|f| f.device != st.cloud.device)
             .map(|f| {
                 (
                     f.device.clone(),
@@ -1410,6 +1452,7 @@ impl App {
             let mut st = self.st.borrow_mut();
             let st = &mut *st;
             let folder = account.folder.clone();
+            let server = Nextcloud::new(account.clone(), password.clone());
             let saved = secrets::set(nextcloud::PASSWORD_KEY, &password).and_then(|()| {
                 st.cloud.nextcloud = Some(account);
                 st.cloud.save(&st.data_dir)
@@ -1424,6 +1467,11 @@ impl App {
                 ),
                 Err(e) => {
                     st.cloud.nextcloud = None;
+                    // Nothing can use the app password now.
+                    let _ = secrets::delete(nextcloud::PASSWORD_KEY);
+                    if let Ok(server) = server {
+                        std::thread::spawn(move || server.revoke());
+                    }
                     show_error(&ui, e.context("could not save the Nextcloud sign-in"));
                 }
             }
@@ -1789,10 +1837,10 @@ impl State {
         ui.set_cashflow_negative(cf.income < cf.spending);
 
         // Per group: a subtotal header, then its accounts.
-        let accounts: Vec<Account> = db::accounts(&self.conn)?
-            .into_iter()
-            .filter(|a| !a.hidden)
-            .collect();
+        let mut accounts = db::accounts(&self.conn)?;
+        let any = !accounts.is_empty();
+        accounts.retain(|a| !a.hidden);
+        ui.set_dash_all_hidden(any && accounts.is_empty());
         let mut rows = Vec::new();
         for group in AccountGroup::ALL {
             let members: Vec<&Account> = accounts
@@ -2233,7 +2281,7 @@ impl State {
     }
 
     /// Signs this PC out of Nextcloud, deleting its app password there and
-    /// here. Joining again later starts over, with this PC's values as the newest.
+    /// here. Joining again later takes the times of its choices from the shared files.
     fn stop_cloud_sync(&mut self) {
         if let Some(account) = self.cloud.nextcloud.take() {
             if let Ok(server) = nextcloud_client(account) {
@@ -2428,12 +2476,6 @@ fn shorten(text: &str, chars: usize) -> String {
     }
     let start: String = text.chars().take(chars - 1).collect();
     format!("{}…", start.trim_end())
-}
-
-/// "1 transaction", "2 transactions".
-fn count(n: impl TryInto<i64>, noun: &str) -> String {
-    let n = n.try_into().unwrap_or(i64::MAX);
-    format!("{n} {noun}{}", if n == 1 { "" } else { "s" })
 }
 
 fn delete_warning(name: &str, txns: i64, rules: i64) -> String {

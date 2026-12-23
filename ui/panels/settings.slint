@@ -99,6 +99,7 @@ export component SettingsPanel {
                     GlassField {
                         text <=> root.setup-token;
                         input-type: InputType.password;
+                        accepted => { if (!root.busy) { root.connect(); } }
                         placeholder: root.connected ? "Setup token · paste a new one only to replace the connection" : "Paste the setup token from bridge.simplefin.org";
                     }
                     GlassButton {

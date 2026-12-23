@@ -161,6 +161,29 @@ fn imported_backup_with_a_category_sync_problem_is_a_success() {
 }
 
 #[test]
+fn imported_backup_says_when_the_bank_connection_was_not_saved() {
+    use base64::Engine;
+    use finance::{backup, db};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = db::db_path(dir.path());
+    drop(db::open(&path).unwrap());
+    let database = base64::engine::general_purpose::STANDARD.encode(std::fs::read(&path).unwrap());
+    let contents = serde_json::json!({
+        "version": 1, "created": "", "database": database,
+        "simplefin_access_url": "https://user:secret@localhost/simplefin",
+    });
+    let sealed = backup::encrypt(contents.to_string().as_bytes(), "long enough pass").unwrap();
+    std::fs::write(dir.path().join("a.finbak"), sealed).unwrap();
+    // There is no keyring here.
+    let out = finance(dir.path(), &["import-backup", "a.finbak"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let warning = text(&out.stderr);
+    assert!(warning.contains("bank connection"), "{warning}");
+    assert!(!warning.contains("secret@"), "{warning}");
+}
+
+#[test]
 fn passphrase_is_hidden_in_a_terminal() {
     // Types a passphrase in a terminal. Returns what it showed, then its settings.
     let export = |dir: &Path, typed: &[u8]| -> String {

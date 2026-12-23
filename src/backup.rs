@@ -15,6 +15,7 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
+use crate::model::count;
 use crate::{db, secrets};
 
 const MAGIC: &[u8; 8] = b"FINBAK1\0";
@@ -36,15 +37,17 @@ pub struct Summary {
     pub transactions: i64,
     pub rules: i64,
     pub includes_connection: bool,
+    /// Why the imported SimpleFIN connection is not in the keyring.
+    pub connection_problem: Option<String>,
 }
 
 impl Summary {
     pub fn describe(&self) -> String {
         format!(
-            "{} accounts, {} transactions, {} rules{}",
-            self.accounts,
-            self.transactions,
-            self.rules,
+            "{}, {}, {}{}",
+            count(self.accounts, "account"),
+            count(self.transactions, "transaction"),
+            count(self.rules, "rule"),
             if self.includes_connection {
                 ", SimpleFIN connection"
             } else {
@@ -63,6 +66,7 @@ fn counts(conn: &Connection, includes_connection: bool) -> Result<Summary> {
         transactions: n("transactions")?,
         rules: n("rules")?,
         includes_connection,
+        connection_problem: None,
     })
 }
 
@@ -231,10 +235,17 @@ pub fn import(
     )
     .context("restoring the backup")?;
     // The data is already replaced, so a keyring failure must not report a failed import.
-    summary.includes_connection = payload
-        .simplefin_access_url
-        .as_deref()
-        .is_some_and(|access| secrets::set(secrets::SIMPLEFIN_ACCESS_URL, access).is_ok());
+    if let Some(access) = payload.simplefin_access_url.as_deref() {
+        match secrets::set(secrets::SIMPLEFIN_ACCESS_URL, access) {
+            Ok(()) => summary.includes_connection = true,
+            Err(e) => {
+                summary.connection_problem = Some(format!(
+                    "The bank connection in the backup was not saved. \
+                     Unlock the system keyring, then import the backup again: {e:#}"
+                ));
+            }
+        }
+    }
     Ok((summary, safety))
 }
 
@@ -251,6 +262,24 @@ fn restrict_permissions(_path: &Path) {}
 mod tests {
     use super::*;
     use crate::model::CategorySource;
+
+    #[test]
+    fn summaries_count_right() {
+        let mut summary = Summary {
+            accounts: 1,
+            transactions: 1,
+            rules: 0,
+            includes_connection: false,
+            connection_problem: None,
+        };
+        assert_eq!(summary.describe(), "1 account, 1 transaction, 0 rules");
+        (summary.accounts, summary.rules) = (2, 1);
+        summary.includes_connection = true;
+        assert_eq!(
+            summary.describe(),
+            "2 accounts, 1 transaction, 1 rule, SimpleFIN connection"
+        );
+    }
 
     #[test]
     fn encryption_round_trips_and_rejects_wrong_passphrase() {

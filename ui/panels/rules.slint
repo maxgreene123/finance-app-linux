@@ -135,6 +135,7 @@ export component RulesPanel {
                 GlassField {
                     placeholder: "Category name";
                     text <=> root.category-name;
+                    accepted => { root.add-category(); }
                 }
                 GlassCombo {
                     width: 140px;

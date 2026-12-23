@@ -10,8 +10,8 @@ export component PickerDialog inherits FocusScope {
     in property <bool> scrim-closes: true;
     callback close();
     key-pressed(event) => {
-        // Tab would walk into the panel behind the scrim.
-        if (event.text == Key.Tab || event.text == Key.Backtab) {
+        // Shift+Tab would walk into the panel behind the scrim.
+        if (event.text == Key.Backtab && root.has-focus) {
             return accept;
         }
         return reject;
@@ -45,5 +45,14 @@ export component PickerDialog inherits FocusScope {
             }
             @children
         }
+    }
+    // Tab past the last control starts again at the first one.
+    FocusScope {
+        x: 0px;
+        y: 0px;
+        width: 1px;
+        height: 1px;
+        focus-on-click: false;
+        focus-gained(reason) => { root.focus(); }
     }
 }

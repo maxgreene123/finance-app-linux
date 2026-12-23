@@ -1,0 +1,46 @@
+import { Theme } from "theme.slint";
+import { Label } from "components/label.slint";
+import { GlassButton } from "components/glass-button.slint";
+
+// Shown instead of the app when it can't start. From the launcher, nobody sees a terminal.
+export component StartProblem inherits Window {
+    in property <string> problem;
+    in property <string> folder;
+    callback open-folder();
+    callback quit();
+
+    title: "Finance";
+    icon: @image-url("../assets/icon/icon-256.png");
+    preferred-width: 560px;
+    min-width: 420px;
+    background: Theme.solid;
+    default-font-family: Theme.family;
+    forward-focus: keys;
+
+    keys := FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == Key.Escape) {
+                root.quit();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    VerticalLayout {
+        padding: 20px;
+        spacing: 12px;
+        Label { text: "Finance could not start"; font-weight: 700; }
+        Label { text: root.problem; color: Theme.warning; wrap: word-wrap; }
+        VerticalLayout {
+            spacing: 2px;
+            Label { text: "Nothing was deleted. Your data folder:"; color: Theme.muted; font-size: Theme.control-size; }
+            Label { text: root.folder; font-size: Theme.control-size; wrap: char-wrap; }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            Rectangle { horizontal-stretch: 1; }
+            GlassButton { text: "Open data folder"; clicked => { root.open-folder(); } }
+            GlassButton { active: true; text: "Close"; clicked => { root.quit(); } }
+        }
+    }
+}

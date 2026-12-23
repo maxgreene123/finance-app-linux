@@ -34,6 +34,8 @@ export component Dashboard {
     in property <string> net;
     in property <bool> net-negative;
     in property <[AccountRow]> accounts;
+    // There are accounts, but `accounts` has none of them.
+    in property <bool> all-hidden;
     in property <string> net-worth;
     in property <bool> net-worth-negative;
     in property <[TxnRow]> recent;
@@ -129,7 +131,7 @@ export component Dashboard {
                         height: 26px;
                     }
                     if root.accounts.length == 0: Label {
-                        text: "No accounts yet. Go to [SETTINGS] to connect SimpleFIN.";
+                        text: root.all-hidden ? "All accounts are hidden. Go to [ACCOUNTS] to show one." : "No accounts yet. Go to [SETTINGS] to connect SimpleFIN.";
                         color: Theme.muted;
                         font-size: Theme.control-size;
                         wrap: word-wrap;

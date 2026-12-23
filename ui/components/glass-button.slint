@@ -46,7 +46,7 @@ export component GlassButton {
         border-radius: root.list-row ? Theme.row-radius : self.height / 2;
         background: root.active ? Theme.accent : touch.pressed ? Theme.tile-pressed : (touch.has-hover || root.highlighted) ? Theme.tile-hover : (root.flat || root.list-row) ? transparent : Theme.tile;
         border-width: focus.has-focus || root.highlighted ? 1px : 0px;
-        border-color: root.active && root.highlighted ? Theme.text : Theme.accent-on-glass;
+        border-color: root.active ? Theme.text : Theme.accent-on-glass;
     }
 
     label := Text {

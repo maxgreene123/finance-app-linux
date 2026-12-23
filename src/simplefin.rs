@@ -12,7 +12,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 use crate::model::{Cents, parse_money};
-use crate::nextcloud::percent_decode;
+use crate::nextcloud::{percent_decode, reason};
 use crate::secrets;
 
 /// The Bridge hard-caps requests at 90 days and warns above 45. A request
@@ -56,9 +56,11 @@ fn no_transactions() -> Option<Vec<STxn>> {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct STxn {
+    #[serde(default, deserialize_with = "or_default")]
     pub id: String,
     #[serde(default, deserialize_with = "or_default")]
     pub posted: i64,
+    #[serde(default)]
     pub amount: Value,
     #[serde(default, deserialize_with = "or_default")]
     pub description: String,
@@ -75,15 +77,15 @@ pub struct STxn {
 #[derive(Debug, Clone, Deserialize)]
 pub struct SAccount {
     pub id: String,
+    #[serde(default, deserialize_with = "or_default")]
     pub name: String,
     #[serde(default, deserialize_with = "or_default")]
     pub org: Org,
     pub currency: Option<String>,
+    #[serde(default)]
     pub balance: Value,
     #[serde(rename = "available-balance")]
     pub available_balance: Option<Value>,
-    #[serde(rename = "balance-date")]
-    pub balance_date: Option<i64>,
     /// `None` if the bank sent null: nothing is known, not that there are none.
     #[serde(default = "no_transactions")]
     pub transactions: Option<Vec<STxn>>,
@@ -160,12 +162,11 @@ impl std::fmt::Display for BridgeError {
 
 impl std::error::Error for BridgeError {}
 
-fn http() -> reqwest::blocking::Client {
+fn http() -> reqwest::Result<reqwest::blocking::Client> {
     reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(120))
         .user_agent("finance-desktop")
         .build()
-        .expect("HTTP client")
 }
 
 /// Exchanges a one-time setup token for the permanent access URL.
@@ -180,7 +181,7 @@ pub fn claim(setup_token: &str) -> Result<String> {
     if url.scheme() != "https" {
         bail!("refusing a non-HTTPS claim URL");
     }
-    let resp = http()
+    let resp = http()?
         .post(url)
         .header(reqwest::header::CONTENT_LENGTH, "0")
         .send()
@@ -192,7 +193,11 @@ pub fn claim(setup_token: &str) -> Result<String> {
         403 => bail!("this setup token was already used or is invalid; create a new one"),
         code => bail!("SimpleFIN Bridge returned HTTP {code} while claiming the token"),
     }
-    let access = resp.text()?.trim().to_string();
+    let access = resp
+        .text()
+        .map_err(reqwest::Error::without_url)
+        .context("reading the answer from SimpleFIN Bridge")?;
+    let access = access.trim().to_string();
     Bridge::from_access_url(&access).context("SimpleFIN returned an unexpected access URL")?;
     Ok(access)
 }
@@ -249,14 +254,16 @@ impl Bridge {
             self.base.as_str().trim_end_matches('/')
         );
         let resp = http()
-            .get(url)
-            .basic_auth(&self.user, Some(&self.pass))
-            .send()
-            .map_err(|e| BridgeError::Other(format!("network error: {e}")))?;
+            .and_then(|http| {
+                http.get(url)
+                    .basic_auth(&self.user, Some(&self.pass))
+                    .send()
+            })
+            .map_err(|e| BridgeError::Other(format!("network error: {}", reason(e))))?;
         match resp.status().as_u16() {
-            200..=299 => resp
-                .json()
-                .map_err(|e| BridgeError::Other(format!("bad response from SimpleFIN: {e}"))),
+            200..=299 => resp.json().map_err(|e| {
+                BridgeError::Other(format!("bad response from SimpleFIN: {}", reason(e)))
+            }),
             403 => Err(BridgeError::Revoked),
             402 => Err(BridgeError::PaymentRequired),
             code => Err(BridgeError::Other(format!(
@@ -287,6 +294,15 @@ mod tests {
         // Valid base64 of an http:// URL is refused before any request.
         let token = base64::engine::general_purpose::STANDARD.encode("http://example.com/claim");
         assert!(claim(&token).unwrap_err().to_string().contains("non-HTTPS"));
+    }
+
+    #[test]
+    fn network_errors_say_why() {
+        let access = "https://user:secret@localhost:1/simplefin";
+        let bridge = Bridge::from_access_url(access).unwrap();
+        let e = bridge.accounts(0).unwrap_err().to_string();
+        assert!(e.contains("refused"), "{e}");
+        assert!(!e.contains("secret"), "{e}");
     }
 
     #[test]

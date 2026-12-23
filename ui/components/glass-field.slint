@@ -35,24 +35,39 @@ export component GlassField {
         overflow: elide;
     }
 
-    input := TextInput {
+    // A text longer than the field scrolls to keep the cursor in sight, as in Slint's LineEdit.
+    view := Rectangle {
         x: 14px;
         width: parent.width - 28px;
         height: parent.height;
-        single-line: true;
-        vertical-alignment: center;
-        text <=> root.text;
-        input-type: root.input-type;
-        color: Theme.text;
-        font-family: Theme.family;
-        font-size: Theme.control-size;
-        selection-background-color: Theme.accent;
-        selection-foreground-color: Theme.accent-text;
-        edited => {
-            root.edited(self.text);
-        }
-        accepted => {
-            root.accepted(self.text);
+        clip: true;
+        input := TextInput {
+            property <length> scroll;
+            x: min(0px, max(parent.width - self.width - self.text-cursor-width, self.scroll));
+            width: max(parent.width - self.text-cursor-width, self.preferred-width);
+            height: parent.height;
+            cursor-position-changed(pos) => {
+                if (pos.x + self.scroll < 0px) {
+                    self.scroll = -pos.x;
+                } else if (pos.x + self.scroll > parent.width - self.text-cursor-width) {
+                    self.scroll = parent.width - pos.x - self.text-cursor-width;
+                }
+            }
+            single-line: true;
+            vertical-alignment: center;
+            text <=> root.text;
+            input-type: root.input-type;
+            color: Theme.text;
+            font-family: Theme.family;
+            font-size: Theme.control-size;
+            selection-background-color: Theme.accent;
+            selection-foreground-color: Theme.accent-text;
+            edited => {
+                root.edited(self.text);
+            }
+            accepted => {
+                root.accepted(self.text);
+            }
         }
     }
 }

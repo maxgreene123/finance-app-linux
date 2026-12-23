@@ -19,6 +19,7 @@ import { WelcomePanel } from "panels/welcome.slint";
 
 export { AccountRow, SpendRow, TxnRow, RuleRow, PickRow, TxnDetails, ChartPoint, NetWorth }
 export { Theme }
+export { StartProblem } from "start-problem.slint";
 
 export component AppWindow inherits Window {
     title: "Finance";
@@ -53,6 +54,7 @@ export component AppWindow inherits Window {
     in property <string> net;
     in property <bool> cashflow-negative;
     in property <[AccountRow]> dash-accounts;
+    in property <bool> dash-all-hidden;
     in property <string> net-worth;
     in property <[TxnRow]> recent;
 
@@ -368,6 +370,7 @@ export component AppWindow inherits Window {
                             net: root.net;
                             net-negative: root.cashflow-negative;
                             accounts: root.dash-accounts;
+                            all-hidden: root.dash-all-hidden;
                             net-worth: root.net-worth;
                             net-worth-negative: root.net-negative;
                             recent: root.recent;

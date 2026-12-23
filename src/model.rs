@@ -256,6 +256,12 @@ pub struct Rule {
     pub priority: i64,
 }
 
+/// "1 transaction", "2 transactions".
+pub fn count(n: impl TryInto<i64>, noun: &str) -> String {
+    let n = n.try_into().unwrap_or(i64::MAX);
+    format!("{n} {noun}{}", if n == 1 { "" } else { "s" })
+}
+
 /// "$1,234.56" or "-$842.10".
 pub fn format_money(c: Cents) -> String {
     let sign = if c < 0 { "-" } else { "" };

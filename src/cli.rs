@@ -51,7 +51,18 @@ fn run() -> Result<()> {
         db::open(&db_path)
     };
     match cmd {
-        "" if args.is_empty() => gui::run(open()?, db_path, data_dir),
+        "" if args.is_empty() => {
+            // Read once here: some damage only shows then.
+            let conn = open().and_then(|conn| {
+                db::accounts(&conn)?;
+                Ok(conn)
+            });
+            let conn = conn.inspect_err(|e| {
+                // Without a display this fails too, and the error is only printed.
+                let _ = gui::show_start_problem(&format!("{e:#}"), &data_dir);
+            })?;
+            gui::run(conn, db_path, data_dir)
+        }
         "sync" => {
             check("sync", 0..=0, &[])?;
             let conn = open()?;
@@ -99,6 +110,9 @@ fn run() -> Result<()> {
                 summary.describe(),
                 safety.display()
             );
+            if let Some(problem) = &summary.connection_problem {
+                eprintln!("warning: {problem}");
+            }
             // The data is already replaced, so this must not report a failed import.
             let mut config = cloud_sync::Config::load(&data_dir);
             if let Err(e) = cloud_sync::adopt_database(&conn, &mut config, &data_dir) {

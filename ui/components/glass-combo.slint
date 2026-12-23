@@ -13,7 +13,21 @@ export component GlassCombo {
     callback selected(int);
 
     property <length> row-height: 32px;
+    // Where the arrow keys are in the open menu.
+    property <int> highlight;
     property <length> pad: root.compact ? 10px : 14px;
+    function open() {
+        root.highlight = root.current-index;
+        popup.show();
+    }
+    function choose(index: int) {
+        if (index >= 0 && index < root.model.length) {
+            root.current-index = index;
+            root.selected(index);
+        }
+        popup.close();
+    }
+
     min-height: root.compact ? 26px : 34px;
     max-height: root.compact ? 26px : 34px;
     preferred-width: 190px;
@@ -52,7 +66,7 @@ export component GlassCombo {
         enabled: root.enabled;
         key-pressed(event) => {
             if (event.text == Key.Return || event.text == " " || event.text == Key.DownArrow) {
-                popup.show();
+                root.open();
                 return accept;
             }
             return reject;
@@ -63,7 +77,7 @@ export component GlassCombo {
         enabled: root.enabled;
         mouse-cursor: pointer;
         clicked => {
-            popup.show();
+            root.open();
         }
     }
 
@@ -72,6 +86,26 @@ export component GlassCombo {
         y: root.height + 4px;
         width: max(root.width, root.menu-width);
         height: min(280px, root.model.length * root.row-height + 10px);
+        forward-focus: keys;
+
+        keys := FocusScope {
+            key-pressed(event) => {
+                if (event.text == Key.UpArrow) {
+                    root.highlight = max(root.highlight - 1, 0);
+                } else if (event.text == Key.DownArrow) {
+                    root.highlight = min(root.highlight + 1, root.model.length - 1);
+                } else if (event.text == Key.Home) {
+                    root.highlight = 0;
+                } else if (event.text == Key.End) {
+                    root.highlight = root.model.length - 1;
+                } else if (event.text == Key.Return || event.text == " ") {
+                    if (!event.repeat) { root.choose(root.highlight); }
+                } else {
+                    return reject;
+                }
+                return accept;
+            }
+        }
 
         Rectangle {
             border-radius: Theme.row-radius;
@@ -85,10 +119,19 @@ export component GlassCombo {
             y: 5px;
             width: parent.width - 10px;
             height: parent.height - 10px;
+            property <int> highlight: root.highlight;
+            changed highlight => {
+                if (self.highlight >= 0) { self.ensure-row-visible(self.highlight, ScrollBehavior.instant); }
+            }
+            init => {
+                if (root.highlight >= 0) { self.ensure-row-visible(root.highlight, ScrollBehavior.instant); }
+            }
             for item[i] in root.model: Rectangle {
                 height: root.row-height;
                 border-radius: 8px;
-                background: i == root.current-index ? Theme.accent : row-touch.has-hover ? Theme.tile-hover : transparent;
+                background: i == root.current-index ? Theme.accent : (row-touch.has-hover || i == root.highlight) ? Theme.tile-hover : transparent;
+                border-width: i == root.highlight ? 1px : 0px;
+                border-color: i == root.current-index ? Theme.text : Theme.accent-on-glass;
                 Text {
                     x: 10px;
                     width: parent.width - 20px;
@@ -102,11 +145,7 @@ export component GlassCombo {
                 }
                 row-touch := TouchArea {
                     mouse-cursor: pointer;
-                    clicked => {
-                        root.current-index = i;
-                        root.selected(i);
-                        popup.close();
-                    }
+                    clicked => { root.choose(i); }
                 }
             }
         }

@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::{DateTime, Duration, Local, NaiveDate, Utc};
 use rusqlite::Connection;
 
@@ -137,6 +137,9 @@ pub fn split_mask(name: &str) -> (String, Option<String>) {
 
 /// `undated` is the day for a transaction the bank gave none.
 fn to_txn(account: &str, t: &STxn, undated: NaiveDate) -> Option<Txn> {
+    if t.id.is_empty() {
+        return None;
+    }
     let date = unix_date(t.posted)
         .or_else(|| t.transacted_at.and_then(unix_date))
         .unwrap_or(undated);
@@ -363,8 +366,15 @@ pub fn apply(
                 db::account(&tx, &id)?.map_or(0, |old| old.balance_cents)
             }
         };
-        let kind = guess_kind(&a.name, &institution, balance).to_string();
-        let (name, mask) = split_mask(&a.name);
+        let mut kind = guess_kind(&a.name, &institution, balance).to_string();
+        let (mut name, mut mask) = split_mask(&a.name);
+        if name.is_empty() {
+            // The bank left it out this time, or always does.
+            name = "Account".into();
+            if let Some(known) = db::account(&tx, &id)? {
+                (name, mask, kind) = (known.name, known.mask, known.kind);
+            }
+        }
         db::upsert_account(
             &tx,
             &Account {
@@ -704,10 +714,10 @@ pub fn connect(conn: &Connection, token: &str) -> Result<String> {
     let access = simplefin::claim(token)?;
     secrets::set(secrets::SIMPLEFIN_ACCESS_URL, &access)?;
     let bridge = Bridge::from_access_url(&access)?;
-    Ok(format!(
-        "SimpleFIN connected · {}",
-        sync_all(conn, &bridge)?.summary()
-    ))
+    // The token is used up, so this must not read as if it could be tried again.
+    let report = sync_all(conn, &bridge)
+        .context("SimpleFIN is connected, but the first sync failed; sync again later")?;
+    Ok(format!("SimpleFIN connected · {}", report.summary()))
 }
 
 /// Run after any data change: transfer detection, then categorization.
@@ -1784,6 +1794,32 @@ mod tests {
             apply(&conn, &bank(serde_json::json!([row])), d(1), d(posted.0)).unwrap();
             assert_eq!(ids(&conn), ["sfin:A:H"], "{held:?} {posted:?}");
         }
+    }
+
+    #[test]
+    fn missing_field_costs_only_its_own_row() {
+        let mut set = bank(serde_json::json!([
+            row("T", d(5), "-1.00", "KROGER"),
+            {"id": "no amount", "posted": 1},
+            {"posted": 1, "amount": "-2.00"}
+        ]));
+        let odd = serde_json::json!({"id": "B", "name": null, "balance-date": "today"});
+        set.accounts.push(serde_json::from_value(odd).unwrap());
+        let conn = db::open_in_memory().unwrap();
+        let report = apply(&conn, &set, d(1), d(10)).unwrap();
+        assert_eq!((report.accounts, report.updated), (2, 1));
+        assert_eq!(report.errors.len(), 2, "{:?}", report.errors);
+        assert_eq!(ids(&conn), ["sfin:A:T"]);
+        let name = |id: &str| db::account(&conn, id).unwrap().unwrap().name;
+        assert_eq!(
+            (name("sfin:A"), name("sfin:B")),
+            ("Checking".into(), "Account".into())
+        );
+
+        // A name left out later does not blank the known one.
+        set.accounts[0].name = String::new();
+        apply(&conn, &set, d(1), d(10)).unwrap();
+        assert_eq!(name("sfin:A"), "Checking");
     }
 
     #[test]
