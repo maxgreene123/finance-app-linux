@@ -1,10 +1,12 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { AccountRow, SpendRow, TxnRow } from "../types.slint";
-import { Label, TileTitle, SectionHeader } from "../components/label.slint";
+import { Label, TileTitle, SectionHeader, NoteMark } from "../components/label.slint";
 import { GlassButton } from "../components/glass-button.slint";
 import { GlassTile } from "../components/glass-tile.slint";
 import { SpendBar } from "../components/spend-bar.slint";
+import { ClickRow } from "../components/click-row.slint";
+import { MonthNav } from "../components/month-nav.slint";
 
 component Figure {
     in property <string> label;
@@ -25,6 +27,7 @@ component Figure {
 
 export component Dashboard {
     in property <string> month-label;
+    in property <bool> month-can-next;
     in property <[SpendRow]> spending;
     in property <string> income;
     in property <string> outflow;
@@ -36,12 +39,18 @@ export component Dashboard {
     in property <[TxnRow]> recent;
     callback month-prev();
     callback month-next();
-    callback navigate(string);
+    callback month-today();
+    callback open-category(int);
+    callback open-account(string);
+    callback open-txn(string);
+    callback all-transactions();
 
     ScrollView {
-        width: parent.width;
+        // The scrollbar goes in the window's margin, beside the tiles.
+        x: 0px;
+        width: parent.width + 12px;
         height: parent.height;
-        content-width: self.visible-width;
+        content-width: root.width;
         content-height: max(self.visible-height, tiles.min-height);
 
         tiles := VerticalLayout {
@@ -60,26 +69,16 @@ export component Dashboard {
                         HorizontalLayout {
                             height: 26px;
                             spacing: 10px;
-                            TileTitle { text: "Spending"; }
-                            SectionHeader {
-                                text: root.month-label;
+                            TileTitle {
+                                text: "Spending";
                                 horizontal-stretch: 1;
-                                horizontal-alignment: right;
                             }
-                            HorizontalLayout {
-                                spacing: 2px;
-                                GlassButton {
-                                    small: true;
-                                    flat: true;
-                                    text: "‹";
-                                    clicked => { root.month-prev(); }
-                                }
-                                GlassButton {
-                                    small: true;
-                                    flat: true;
-                                    text: "›";
-                                    clicked => { root.month-next(); }
-                                }
+                            MonthNav {
+                                label: root.month-label;
+                                can-next: root.month-can-next;
+                                prev => { root.month-prev(); }
+                                next => { root.month-next(); }
+                                today => { root.month-today(); }
                             }
                         }
                         if root.spending.length == 0: Label {
@@ -92,6 +91,7 @@ export component Dashboard {
                                 category: row.category;
                                 amount: row.amount;
                                 fraction: row.fraction;
+                                clicked => { root.open-category(row.id); }
                             }
                         }
                         Rectangle { vertical-stretch: 1; }
@@ -134,20 +134,27 @@ export component Dashboard {
                         font-size: Theme.control-size;
                         wrap: word-wrap;
                     }
-                    for a[i] in root.accounts: HorizontalLayout {
-                        spacing: 8px;
-                        padding-top: a.is-header && i > 0 ? 8px : 0px;
-                        Label {
-                            text: a.label;
-                            horizontal-stretch: 1;
-                            color: a.is-header ? Theme.muted : Theme.text;
-                            font-size: a.is-header ? Theme.small-size : Theme.control-size;
-                        }
-                        Label {
-                            text: a.balance;
-                            horizontal-alignment: right;
-                            color: a.negative ? Theme.error : a.is-header ? Theme.muted : Theme.text;
-                            font-size: a.is-header ? Theme.small-size : Theme.control-size;
+                    VerticalLayout {
+                        for a[i] in root.accounts: ClickRow {
+                            height: a.is-header && i > 0 ? 30px : 22px;
+                            enabled: !a.is-header;
+                            clicked => { root.open-account(a.id); }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                padding-top: a.is-header && i > 0 ? 8px : 0px;
+                                Label {
+                                    text: a.label;
+                                    horizontal-stretch: 1;
+                                    color: a.is-header ? Theme.muted : Theme.text;
+                                    font-size: a.is-header ? Theme.small-size : Theme.control-size;
+                                }
+                                Label {
+                                    text: a.balance;
+                                    horizontal-alignment: right;
+                                    color: a.negative ? Theme.error : a.is-header ? Theme.muted : Theme.text;
+                                    font-size: a.is-header ? Theme.small-size : Theme.control-size;
+                                }
+                            }
                         }
                     }
                     Rectangle { vertical-stretch: 1; }
@@ -180,7 +187,7 @@ export component Dashboard {
                     GlassButton {
                         small: true;
                         text: "All transactions";
-                        clicked => { root.navigate("txns"); }
+                        clicked => { root.all-transactions(); }
                     }
                 }
                 if root.recent.length == 0: Label {
@@ -189,32 +196,36 @@ export component Dashboard {
                     font-size: Theme.control-size;
                 }
                 VerticalLayout {
-                    for t in root.recent: HorizontalLayout {
-                        spacing: 12px;
+                    for t in root.recent: ClickRow {
                         height: 22px;
-                        Label {
-                            text: t.date;
-                            width: 48px;
-                            color: Theme.muted;
-                            font-size: Theme.control-size;
-                        }
-                        Label {
-                            text: t.name;
-                            horizontal-stretch: 1;
-                            font-size: Theme.control-size;
-                        }
-                        Label {
-                            text: t.category;
-                            width: 170px;
-                            color: Theme.muted;
-                            font-size: Theme.control-size;
-                        }
-                        Label {
-                            text: t.amount;
-                            width: 110px;
-                            horizontal-alignment: right;
-                            color: t.transfer ? Theme.muted : t.inflow ? Theme.success : Theme.text;
-                            font-size: Theme.control-size;
+                        clicked => { root.open-txn(t.id); }
+                        HorizontalLayout {
+                            spacing: 12px;
+                            Label {
+                                text: t.date;
+                                width: 48px;
+                                color: Theme.muted;
+                                font-size: Theme.control-size;
+                            }
+                            Label {
+                                text: t.name;
+                                horizontal-stretch: 1;
+                                font-size: Theme.control-size;
+                            }
+                            if t.note: NoteMark { }
+                            Label {
+                                text: t.category;
+                                width: 170px;
+                                color: Theme.muted;
+                                font-size: Theme.control-size;
+                            }
+                            Label {
+                                text: t.amount;
+                                width: 110px;
+                                horizontal-alignment: right;
+                                color: t.transfer ? Theme.muted : t.inflow ? Theme.success : Theme.text;
+                                font-size: Theme.control-size;
+                            }
                         }
                     }
                 }

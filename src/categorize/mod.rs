@@ -37,6 +37,15 @@ pub(crate) fn shares_word(a: &str, b: &str) -> bool {
         .any(|w| b.split_whitespace().filter(long).any(|v| v == w))
 }
 
+/// True if the built-in rules know the merchant as a gas station.
+pub(crate) fn is_gas_station(t: &Txn) -> bool {
+    let payee = t.merchant_name.as_deref().unwrap_or_default();
+    let names = normalize_merchant(&format!("{} {payee}", t.name));
+    DEFAULT_RULES.iter().any(|(pattern, _, category)| {
+        *category == "Gas" && contains_word(&names, &normalize_merchant(pattern))
+    })
+}
+
 fn normalize(raw: &str, starred_words: bool) -> String {
     static RE: OnceLock<[Regex; 7]> = OnceLock::new();
     let [auth_prefix, card_suffix, processor, star_any, star_ref, possessive, state] = RE.get_or_init(|| {
@@ -126,9 +135,18 @@ pub fn display_name(t: &Txn) -> String {
 /// The pattern a learned rule should use for a transaction: the clean payee
 /// merchant name when present, else the normalized description.
 pub fn learn_pattern(t: &Txn) -> String {
-    match &t.merchant_name {
+    let mut pattern = match &t.merchant_name {
         Some(m) if !normalize_merchant(m).is_empty() => normalize_merchant(m),
         _ => normalize_merchant(&t.name),
+    };
+    // A rule normalizes its pattern again, which can drop another word: "CAFE LA CA" is
+    // "CAFE LA", then "CAFE". Shows the text the rule goes by.
+    loop {
+        let shorter = normalize_merchant(&pattern);
+        if shorter.is_empty() || shorter == pattern {
+            return pattern;
+        }
+        pattern = shorter;
     }
 }
 
@@ -306,11 +324,17 @@ pub fn add_contains_rule(conn: &Connection, pattern: &str, category_id: i64) -> 
 /// Re-categorizes every transaction the user has not categorized by hand.
 /// Returns how many changed.
 pub fn apply_all(conn: &Connection) -> Result<usize> {
+    apply_to(conn, |_| true)
+}
+
+/// `apply_all` for the transactions `pick` is true for. Cleaning names takes most of the
+/// time, so a few are much faster than all.
+pub fn apply_to(conn: &Connection, pick: impl Fn(&Txn) -> bool) -> Result<usize> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     let cat = Categorizer::load(&tx)?;
     let mut changed = 0;
     for t in db::all_txns(&tx)? {
-        if t.category_source == CategorySource::User {
+        if t.category_source == CategorySource::User || !pick(&t) {
             continue;
         }
         let (id, source) = cat.categorize(&t);

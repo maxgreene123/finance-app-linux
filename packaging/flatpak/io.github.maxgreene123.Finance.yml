@@ -19,6 +19,8 @@ finish-args:
   # Same database as non-Flatpak builds.
   - --filesystem=xdg-config/finance-app:create
   - --unset-env=XDG_CONFIG_HOME
+  # Accent colour and glass opacity. The folder, so a replaced file is followed too.
+  - --filesystem=xdg-config/hyprland-settings:ro
 modules:
   - name: finance
     buildsystem: simple
@@ -41,14 +43,14 @@ modules:
     sources:
       - type: dir
         path: ../..
-      # Must match skia-bindings in Cargo.lock; the build log names the file it wants.
-      - type: file
-        url: https://github.com/rust-skia/skia-binaries/releases/download/0.157.0/skia-binaries-30669978c3f39a73e8a7-x86_64-unknown-linux-gnu-ganesh-gl-jpegd-jpege-pdf-vulkan.tar.gz
-        sha256: 6e3dbc01dd725d31598513f24a3eb4cdd161eaf7530d355839f4447f01f94fbc
-        dest-filename: skia-binaries.tar.gz
         skip:
           - .git
           - target
           - dist
           - .flatpak-builder
           - packaging/arch
+      # Must match skia-bindings in Cargo.lock; the build log names the file it wants.
+      - type: file
+        url: https://github.com/rust-skia/skia-binaries/releases/download/0.157.0/skia-binaries-30669978c3f39a73e8a7-x86_64-unknown-linux-gnu-ganesh-gl-jpegd-jpege-pdf-vulkan.tar.gz
+        sha256: 6e3dbc01dd725d31598513f24a3eb4cdd161eaf7530d355839f4447f01f94fbc
+        dest-filename: skia-binaries.tar.gz

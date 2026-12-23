@@ -13,9 +13,22 @@ The Bridge refreshes about once a day. The first sync fetches the last 44 days. 
 
 ## Categories
 
-The first match wins: your manual choice, your rules, transfers, then the built-in rules in `src/categorize/defaults.rs`. When you change a category by hand, Finance offers to make it a rule. Transfers don't count as spending.
+The first match wins: your manual choice, your rules, transfers, then the built-in rules in `src/categorize/defaults.rs`. When you change a category by hand and other transactions have the same name, Finance offers to make it a rule. Transfers don't count as spending.
 
-Select a category in Transactions to search by name or create a spending category. In Rules, select a category and choose its icon.
+Select a category in Transactions to search by name or create a spending category. **Automatic** clears your choice, so the rules decide again. In Rules, select a category to choose its icon, or to rename or delete one you made.
+
+## Look around
+
+Click a category or account on the dashboard to see its transactions. Click a transaction for its details and a note. Search finds names, categories, notes, and amounts, such as `42.17`. `[ACCOUNTS]` charts your net worth over a week to a year; point at the chart to read a day.
+
+| Keys | |
+| --- | --- |
+| `Ctrl+1` to `Ctrl+5` | Switch panels |
+| `Ctrl+F` | Search transactions |
+| `Ctrl+R`, `F5` | Sync |
+| `Ctrl+,` | Settings |
+| `Esc` | Close the dialog, clear the search, or go back to the dashboard |
+| `Up`, `Down`, `Enter` | Pick a category |
 
 ## Sync between devices
 

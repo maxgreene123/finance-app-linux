@@ -15,12 +15,21 @@ export component RulesPanel {
     in-out property <string> category-name;
     in-out property <int> category-pick: 0;
     in-out property <int> category-kind: 0;
+    // Id of the rule whose delete button waits for a second click.
+    in-out property <int> confirm-rule: -1;
+    // False for a built-in category.
+    in property <bool> category-custom;
+    in property <bool> confirm-delete;
+    in property <string> delete-text;
     callback add-rule();
     callback delete-rule(int);
     callback reapply();
     callback add-category();
     callback rename-category();
     callback pick-icon();
+    callback category-picked();
+    callback delete-category();
+    callback cancel-delete();
 
     VerticalLayout {
         spacing: 10px;
@@ -86,7 +95,8 @@ export component RulesPanel {
                     }
                     Label {
                         text: "→ " + r.category;
-                        width: 220px;
+                        // Gives way to the wider button, so the text stays in place.
+                        width: root.confirm-rule == r.id ? 126px : 220px;
                         color: Theme.muted;
                         font-size: Theme.control-size;
                     }
@@ -95,8 +105,19 @@ export component RulesPanel {
                         GlassButton {
                             small: true;
                             flat: true;
-                            text: "×";
-                            clicked => { root.delete-rule(r.id); }
+                            text: root.confirm-rule == r.id ? "Confirm delete" : "×";
+                            // Set here: Slint lays it out for the old text otherwise.
+                            width: root.confirm-rule == r.id ? 126px : 32px;
+                            color: root.confirm-rule == r.id ? Theme.error : Theme.text;
+                            confirming: root.confirm-rule == r.id;
+                            clicked => {
+                                if (root.confirm-rule == r.id) {
+                                    root.confirm-rule = -1;
+                                    root.delete-rule(r.id);
+                                } else {
+                                    root.confirm-rule = r.id;
+                                }
+                            }
                         }
                     }
                 }
@@ -107,7 +128,7 @@ export component RulesPanel {
             VerticalLayout {
                 spacing: 1px;
                 TileTitle { text: "Categories"; }
-                SectionHeader { text: "To rename one, type the new name, pick the category, and choose Rename"; }
+                SectionHeader { text: "To rename one, type the new name, pick the category, and choose Rename · built-in ones stay as they are"; }
             }
             HorizontalLayout {
                 spacing: 8px;
@@ -132,6 +153,7 @@ export component RulesPanel {
                     width: 220px;
                     model: root.category-names;
                     current-index <=> root.category-pick;
+                    selected => { root.category-picked(); }
                 }
                 GlassButton {
                     text: "Choose icon";
@@ -139,9 +161,27 @@ export component RulesPanel {
                 }
                 GlassButton {
                     text: "Rename";
+                    enabled: root.category-custom;
                     clicked => { root.rename-category(); }
                 }
+                GlassButton {
+                    text: root.confirm-delete ? "Confirm delete" : "Delete";
+                    color: root.confirm-delete ? Theme.error : Theme.text;
+                    confirming: root.confirm-delete;
+                    enabled: root.category-custom;
+                    clicked => { root.delete-category(); }
+                }
+                if root.confirm-delete: GlassButton {
+                    text: "Cancel";
+                    clicked => { root.cancel-delete(); }
+                }
                 Rectangle { horizontal-stretch: 1; }
+            }
+            if root.confirm-delete: Label {
+                text: root.delete-text;
+                color: Theme.warning;
+                font-size: Theme.control-size;
+                wrap: word-wrap;
             }
         }
     }

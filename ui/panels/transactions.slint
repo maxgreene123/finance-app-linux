@@ -1,22 +1,20 @@
 import { ListView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { TxnRow } from "../types.slint";
-import { Label, SectionHeader } from "../components/label.slint";
+import { Label, SectionHeader, NoteMark } from "../components/label.slint";
 import { GlassButton } from "../components/glass-button.slint";
 import { GlassField } from "../components/glass-field.slint";
 import { GlassCombo } from "../components/glass-combo.slint";
 import { GlassTile } from "../components/glass-tile.slint";
+import { ClickRow } from "../components/click-row.slint";
+import { MonthNav } from "../components/month-nav.slint";
 
-component TxnLine {
+component TxnLine inherits ClickRow {
     in property <TxnRow> line;
     callback pick-category(string);
 
     height: 30px;
-    Rectangle {
-        border-radius: Theme.row-radius;
-        background: touch.has-hover ? Theme.tile-hover : transparent;
-    }
-    touch := TouchArea {}
+    bleed: 0px;
     HorizontalLayout {
         spacing: 12px;
         padding: 2px;
@@ -34,6 +32,7 @@ component TxnLine {
             color: root.line.pending ? Theme.muted : Theme.text;
             font-size: Theme.control-size;
         }
+        if root.line.note: NoteMark { }
         Label {
             text: root.line.account;
             width: 170px;
@@ -67,28 +66,41 @@ export component TransactionsPanel {
     in-out property <int> category-filter: 0;
     in-out property <string> search;
     in property <string> month-label;
+    in property <bool> month-can-next;
+    // A search covers all dates, so there is no month to change.
+    in property <bool> all-dates;
     in property <string> footer;
     in property <bool> learn-visible;
     in property <string> learn-text;
+    in property <string> learn-count;
     callback filters-changed();
     callback month-prev();
     callback month-next();
+    callback month-today();
+    callback open-txn(string);
     callback pick-category(string);
     callback learn-accept();
     callback learn-dismiss();
+
+    public function focus-search() {
+        search-field.focus();
+        search-field.select-all();
+    }
+    public function to-top() { list.content-y = 0px; }
 
     VerticalLayout {
         spacing: 10px;
         GlassTile {
             HorizontalLayout {
                 spacing: 8px;
-                GlassField {
-                    placeholder: "Search description, category, notes";
+                search-field := GlassField {
+                    placeholder: "Search name, category, note, amount";
                     text <=> root.search;
                     edited => { root.filters-changed(); }
                 }
                 GlassCombo {
                     width: 170px;
+                    menu-width: 340px;
                     model: root.account-names;
                     current-index <=> root.account-filter;
                     selected => { root.filters-changed(); }
@@ -99,25 +111,13 @@ export component TransactionsPanel {
                     current-index <=> root.category-filter;
                     selected => { root.filters-changed(); }
                 }
-                HorizontalLayout {
-                    padding-top: 1px;
-                    padding-bottom: 1px;
-                    GlassButton {
-                        flat: true;
-                        text: "‹";
-                        clicked => { root.month-prev(); }
-                    }
-                    Label {
-                        text: root.month-label;
-                        width: 116px;
-                        horizontal-alignment: center;
-                        font-size: Theme.control-size;
-                    }
-                    GlassButton {
-                        flat: true;
-                        text: "›";
-                        clicked => { root.month-next(); }
-                    }
+                MonthNav {
+                    label: root.month-label;
+                    enabled: !root.all-dates;
+                    can-next: root.month-can-next;
+                    prev => { root.month-prev(); }
+                    next => { root.month-next(); }
+                    today => { root.month-today(); }
                 }
             }
         }
@@ -134,7 +134,10 @@ export component TransactionsPanel {
                     text: "Just this one";
                     clicked => { root.learn-dismiss(); }
                 }
-                Rectangle { horizontal-stretch: 1; }
+                SectionHeader {
+                    text: root.learn-count;
+                    horizontal-stretch: 1;
+                }
             }
         }
 
@@ -179,10 +182,11 @@ export component TransactionsPanel {
                 color: Theme.muted;
                 font-size: Theme.control-size;
             }
-            ListView {
+            list := ListView {
                 vertical-stretch: 1;
                 for row in root.rows: TxnLine {
                     line: row;
+                    clicked => { root.open-txn(row.id); }
                     pick-category(id) => { root.pick-category(id); }
                 }
             }

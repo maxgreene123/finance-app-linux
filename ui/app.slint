@@ -4,8 +4,9 @@ import "../assets/fonts/JetBrainsMonoNerdFont-Bold.ttf";
 import { ListView } from "std-widgets.slint";
 import { GlassField } from "components/glass-field.slint";
 import { PickerDialog } from "components/picker-dialog.slint";
+import { TxnDialog } from "components/txn-dialog.slint";
 import { Theme } from "theme.slint";
-import { AccountRow, SpendRow, TxnRow, RuleRow, PickRow } from "types.slint";
+import { AccountRow, SpendRow, TxnRow, RuleRow, PickRow, TxnDetails, ChartPoint, NetWorth } from "types.slint";
 import { Label, TileTitle, SectionHeader } from "components/label.slint";
 import { GlassButton } from "components/glass-button.slint";
 import { TopBar } from "bar.slint";
@@ -16,7 +17,7 @@ import { RulesPanel } from "panels/rules.slint";
 import { SettingsPanel } from "panels/settings.slint";
 import { WelcomePanel } from "panels/welcome.slint";
 
-export { AccountRow, SpendRow, TxnRow, RuleRow, PickRow }
+export { AccountRow, SpendRow, TxnRow, RuleRow, PickRow, TxnDetails, ChartPoint, NetWorth }
 export { Theme }
 
 export component AppWindow inherits Window {
@@ -30,9 +31,10 @@ export component AppWindow inherits Window {
     background: Theme.background;
     default-font-family: Theme.family;
     default-font-size: Theme.font-size;
+    forward-focus: keys;
 
     in-out property <string> panel: "dash";
-    in property <string> message;
+    in-out property <string> message;
     in property <bool> message-error;
     in property <bool> busy;
 
@@ -44,6 +46,7 @@ export component AppWindow inherits Window {
 
     // Dashboard
     in property <string> month-label;
+    in property <bool> month-can-next;
     in property <[SpendRow]> spending;
     in property <string> income;
     in property <string> outflow;
@@ -55,6 +58,10 @@ export component AppWindow inherits Window {
 
     // Accounts
     in property <[AccountRow]> account-rows;
+    in property <NetWorth> net-worth-chart;
+    in property <[ChartPoint]> net-points;
+    // Place in ChartRange::ALL.
+    in-out property <int> net-range: 3;
 
     // Transactions
     in property <[TxnRow]> txns;
@@ -64,9 +71,19 @@ export component AppWindow inherits Window {
     in-out property <int> category-filter;
     in-out property <string> search;
     in property <string> txn-month-label;
+    in property <bool> txn-month-can-next;
+    in property <bool> txn-all-dates;
     in property <string> txn-footer;
     in property <bool> learn-visible;
     in property <string> learn-text;
+    in property <string> learn-count;
+
+    // Transaction details
+    in property <TxnDetails> details;
+    in-out property <string> details-note;
+    in-out property <bool> details-note-saved;
+    // The rule offer is for the transaction shown.
+    in property <bool> details-offer;
 
     // Rules
     in property <[RuleRow]> rules;
@@ -76,6 +93,10 @@ export component AppWindow inherits Window {
     in-out property <string> category-name;
     in-out property <int> category-pick;
     in-out property <int> category-kind;
+    in-out property <int> confirm-rule: -1;
+    in property <bool> category-custom;
+    in-out property <bool> confirm-delete-category;
+    in property <string> delete-category-text;
 
     // Settings
     in-out property <string> setup-token;
@@ -84,6 +105,7 @@ export component AppWindow inherits Window {
     in-out property <string> backup-passphrase;
     in-out property <bool> include-connection: true;
     in property <string> import-pending;
+    in property <bool> exporting;
     in-out property <int> interval-index: 2;
     in property <string> data-dir;
 
@@ -91,6 +113,9 @@ export component AppWindow inherits Window {
     in property <[PickRow]> picker-rows;
     in-out property <string> picker-query;
     in property <bool> picker-can-create;
+    // Places in picker-rows, -1 for none: where the arrow keys are, and the current value.
+    in property <int> picker-highlight: -1;
+    in property <int> picker-current: -1;
 
     in property <[string]> sync-modes;
     in-out property <int> sync-mode-index;
@@ -111,6 +136,15 @@ export component AppWindow inherits Window {
     callback sync-now();
     callback month-prev();
     callback month-next();
+    callback month-today();
+    callback open-category(int);
+    callback open-account(string);
+    callback open-txn(string);
+    callback all-transactions();
+    callback details-pick-category();
+    callback details-save-note();
+    callback details-closed();
+    callback net-range-changed();
     callback link-bank();
     callback relink(string);
     callback toggle-hidden(string);
@@ -118,11 +152,14 @@ export component AppWindow inherits Window {
     callback txn-filters-changed();
     callback txn-month-prev();
     callback txn-month-next();
+    callback txn-month-today();
     callback pick-category(string);
     callback picker-query-changed();
     callback picker-choose(int);
     callback picker-accept();
     callback picker-create();
+    callback picker-move(int);
+    callback picker-closed();
     callback connect-nextcloud();
     callback nextcloud-sign-in();
     callback nextcloud-cancel();
@@ -138,7 +175,9 @@ export component AppWindow inherits Window {
     callback reapply-rules();
     callback add-category();
     callback rename-category();
-    callback save-settings();
+    callback category-picked();
+    callback delete-category();
+    callback interval-changed();
     callback export-csv();
     callback open-data-folder();
     in-out property <bool> confirm-reset;
@@ -151,263 +190,458 @@ export component AppWindow inherits Window {
     callback confirm-import();
     callback cancel-import();
 
-    function go(p: string) {
+    public function go(p: string) {
         // A confirmation left armed would act on the next click, whenever that is.
         root.confirm-reset = false;
         root.confirm-disconnect = false;
+        root.confirm-delete-category = false;
+        root.confirm-rule = -1;
         root.panel = p;
         root.navigated(p);
     }
 
-    Rectangle {
-        bar := TopBar {
-            visible: root.panel != "welcome";
-            x: 0px;
-            y: 0px;
-            width: parent.width;
-            panel: root.panel;
-            net-label: root.net-label;
-            net-negative: root.net-negative;
-            sync-label: root.sync-label;
-            sync-warning: root.sync-warning;
-            navigate(p) => { root.go(p); }
-            sync-now => { root.sync-now(); }
+    public function txns-to-top() { txns-panel.to-top(); }
+
+    // Keys go nowhere once the focused element is hidden or gone, so the window takes the
+    // focus back whenever a panel, a dialog, or a button that can hold it goes away.
+    function take-keys() { keys.focus(); }
+    property <bool> search-next;
+    changed panel => {
+        if (root.search-next) {
+            root.search-next = false;
+            txns-panel.focus-search();
+        } else {
+            root.take-keys();
         }
+    }
+    changed dialog => {
+        if (root.dialog == "") { root.take-keys(); }
+    }
 
-        // The window is the glass frame (PanelHost.qml); panels lay glass tiles on it.
-        frame := Rectangle {
-            y: Theme.bar-height;
-            height: parent.height - Theme.bar-height;
+    function find() {
+        if (root.panel == "txns") {
+            txns-panel.focus-search();
+        } else {
+            root.search-next = true;
+            root.go("txns");
+        }
+    }
 
-            VerticalLayout {
-                padding: 12px;
-                spacing: 10px;
-                HorizontalLayout {
-                    padding-left: 4px;
+    function close-dialog() {
+        if (root.dialog == "category" || root.dialog == "icon") {
+            root.picker-closed();
+        } else if (root.dialog == "txn") {
+            root.details-closed();
+        } else {
+            root.nextcloud-cancel();
+        }
+    }
+
+    // True if the key was a shortcut. A dialog and the welcome screen have none but Escape.
+    function shortcut(event: KeyEvent) -> bool {
+        if (root.dialog != "") {
+            if (event.text == Key.Escape) {
+                root.close-dialog();
+                return true;
+            }
+            return false;
+        }
+        if (root.panel == "welcome" || event.modifiers.alt || event.modifiers.shift || event.modifiers.meta) {
+            return false;
+        }
+        if (event.modifiers.control) {
+            if (event.text == "1") { root.go("dash"); return true; }
+            if (event.text == "2") { root.go("accts"); return true; }
+            if (event.text == "3") { root.go("txns"); return true; }
+            if (event.text == "4") { root.go("rules"); return true; }
+            if (event.text == "5" || event.text == ",") { root.go("set"); return true; }
+            if (event.text == "f") { root.find(); return true; }
+        }
+        if (event.modifiers.control ? event.text == "r" : event.text == Key.F5) {
+            // Holding the key down is one sync.
+            if (!event.repeat) { root.sync-now(); }
+            return true;
+        }
+        if (event.text == Key.Escape && !event.modifiers.control) {
+            if (root.panel == "txns" && root.search != "") {
+                root.search = "";
+                root.txn-filters-changed();
+            } else if (root.panel != "dash") {
+                root.go("dash");
+            }
+            return true;
+        }
+        return false;
+    }
+
+    // Fits beside the title: then it comes and goes without moving the panel below. The
+    // font is monospaced, 0.6 of its size wide.
+    property <bool> message-beside: !root.message-error && root.message.character-count * 0.6 * Theme.control-size < root.width - 300px;
+
+    // Around everything, so it sees each key before the focused element does.
+    keys := FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        capture-key-pressed(event) => { return root.shortcut(event) ? accept : reject; }
+
+        Rectangle {
+            bar := TopBar {
+                visible: root.panel != "welcome";
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                panel: root.panel;
+                net-label: root.net-label;
+                net-negative: root.net-negative;
+                sync-label: root.sync-label;
+                sync-warning: root.sync-warning;
+                navigate(p) => { root.go(p); }
+                sync-now => { root.sync-now(); }
+            }
+
+            // The window is the glass frame (PanelHost.qml); panels lay glass tiles on it.
+            frame := Rectangle {
+                y: Theme.bar-height;
+                height: parent.height - Theme.bar-height;
+
+                VerticalLayout {
+                    padding: 12px;
                     spacing: 10px;
-                    height: 26px;
-                    TileTitle {
-                        text: root.panel == "welcome" ? "Welcome to Finance" : root.panel == "dash" ? "Dashboard" : root.panel == "accts" ? "Accounts" : root.panel == "txns" ? "Transactions" : root.panel == "rules" ? "Rules" : "Settings";
-                        horizontal-stretch: 1;
+                    HorizontalLayout {
+                        padding-left: 4px;
+                        spacing: 10px;
+                        height: 26px;
+                        TileTitle {
+                            text: root.panel == "welcome" ? "Welcome to Finance" : root.panel == "dash" ? "Dashboard" : root.panel == "accts" ? "Accounts" : root.panel == "txns" ? "Transactions" : root.panel == "rules" ? "Rules" : "Settings";
+                        }
+                        Label {
+                            text: root.message-beside ? root.message : "";
+                            color: Theme.muted;
+                            font-size: Theme.control-size;
+                            horizontal-stretch: 1;
+                        }
+                        if root.busy && !(root.message-beside && root.message != ""): SectionHeader {
+                            text: "Syncing…";
+                        }
+                        if root.panel != "dash" && root.panel != "welcome": GlassButton {
+                            small: true;
+                            flat: true;
+                            text: "Close";
+                            clicked => { root.go("dash"); }
+                        }
                     }
-                    if root.busy: SectionHeader {
-                        text: "Syncing…";
+                    if root.message != "" && !root.message-beside: HorizontalLayout {
+                        padding-left: 4px;
+                        spacing: 10px;
+                        Label {
+                            text: root.message;
+                            color: root.message-error ? Theme.warning : Theme.muted;
+                            font-size: Theme.control-size;
+                            horizontal-stretch: 1;
+                            wrap: word-wrap;
+                        }
+                        // An error stays until it is dismissed or replaced.
+                        if root.message-error: VerticalLayout {
+                            alignment: start;
+                            GlassButton {
+                                small: true;
+                                flat: true;
+                                text: "×";
+                                clicked => {
+                                    root.message = "";
+                                    root.take-keys();
+                                }
+                            }
+                        }
                     }
-                    if root.panel != "dash" && root.panel != "welcome": GlassButton {
-                        small: true;
-                        flat: true;
-                        text: "Close";
-                        clicked => { root.go("dash"); }
-                    }
-                }
-                if root.message != "": Label {
-                    text: root.message;
-                    color: root.message-error ? Theme.warning : Theme.muted;
-                    font-size: Theme.control-size;
-                    wrap: word-wrap;
-                }
-                Rectangle {
-                    vertical-stretch: 1;
-                    Dashboard {
-                        width: parent.width;
-                        height: parent.height;
-                        visible: root.panel == "dash";
-                        month-label: root.month-label;
-                        spending: root.spending;
-                        income: root.income;
-                        outflow: root.outflow;
-                        net: root.net;
-                        net-negative: root.cashflow-negative;
-                        accounts: root.dash-accounts;
-                        net-worth: root.net-worth;
-                        net-worth-negative: root.net-negative;
-                        recent: root.recent;
-                        month-prev => { root.month-prev(); }
-                        month-next => { root.month-next(); }
-                        navigate(p) => { root.go(p); }
-                    }
-                    AccountsPanel {
-                        width: parent.width;
-                        height: parent.height;
-                        visible: root.panel == "accts";
-                        rows: root.account-rows;
-                        busy: root.busy;
-                        link-bank => { root.link-bank(); }
-                        import-file => { root.import-file(""); }
-                        sync-now => { root.sync-now(); }
-                        relink(id) => { root.relink(id); }
-                        toggle-hidden(id) => { root.toggle-hidden(id); }
-                        import-into(id) => { root.import-file(id); }
-                    }
-                    txns-panel := TransactionsPanel {
-                        width: parent.width;
-                        height: parent.height;
-                        visible: root.panel == "txns";
-                        rows: root.txns;
-                        account-names: root.account-names;
-                        category-filter-names: root.category-filter-names;
-                        account-filter <=> root.account-filter;
-                        category-filter <=> root.category-filter;
-                        search <=> root.search;
-                        month-label: root.txn-month-label;
-                        footer: root.txn-footer;
-                        learn-visible: root.learn-visible;
-                        learn-text: root.learn-text;
-                        filters-changed => { root.txn-filters-changed(); }
-                        month-prev => { root.txn-month-prev(); }
-                        month-next => { root.txn-month-next(); }
-                        pick-category(id) => { root.pick-category(id); }
-                        learn-accept => { root.learn-accept(); }
-                        learn-dismiss => { root.learn-dismiss(); }
-                    }
-                    RulesPanel {
-                        width: parent.width;
-                        height: parent.height;
-                        visible: root.panel == "rules";
-                        rules: root.rules;
-                        category-names: root.rule-category-names;
-                        pattern <=> root.rule-pattern;
-                        rule-category <=> root.rule-category;
-                        category-name <=> root.category-name;
-                        category-pick <=> root.category-pick;
-                        category-kind <=> root.category-kind;
-                        add-rule => { root.add-rule(); }
-                        delete-rule(id) => { root.delete-rule(id); }
-                        reapply => { root.reapply-rules(); }
-                        add-category => { root.add-category(); }
-                        pick-icon => { root.pick-icon(); }
-                        rename-category => { root.rename-category(); }
-                    }
-                    WelcomePanel {
-                        width: parent.width;
-                        height: parent.height;
-                        visible: root.panel == "welcome";
-                        setup-token <=> root.setup-token;
-                        backup-passphrase <=> root.backup-passphrase;
-                        import-pending: root.import-pending;
-                        busy: root.busy;
-                        connect => { root.connect-simplefin(); }
-                        open-bridge => { root.open-bridge(); }
-                        import-backup => { root.import-backup(); }
-                        confirm-import => { root.confirm-import(); }
-                        cancel-import => { root.cancel-import(); }
-                        skip => { root.go("dash"); }
-                    }
-                    SettingsPanel {
-                        width: parent.width;
-                        height: parent.height;
-                        visible: root.panel == "set";
-                        setup-token <=> root.setup-token;
-                        connected: root.sfin-connected;
-                        confirm-disconnect: root.confirm-disconnect;
-                        busy: root.busy;
-                        interval-index <=> root.interval-index;
-                        data-dir: root.data-dir;
-                        sync-modes: root.sync-modes;
-                        sync-mode-index <=> root.sync-mode-index;
-                        this-device: root.this-device;
-                        change-sync-mode(index) => { root.change-sync-mode(index); }
-                        cloud-on: root.cloud-on;
-                        cloud-account: root.cloud-account;
-                        cloud-status: root.cloud-status;
-                        cloud-error: root.cloud-error;
-                        cloud-syncing: root.cloud-syncing;
-                        connect-nextcloud => { root.connect-nextcloud(); }
-                        cloud-sync-now => { root.cloud-sync-now(); }
-                        change-cloud-folder => { root.change-cloud-folder(); }
-                        stop-cloud-sync => { root.stop-cloud-sync(); }
-                        save => { root.save-settings(); }
-                        export-csv => { root.export-csv(); }
-                        open-data-folder => { root.open-data-folder(); }
-                        confirm-reset: root.confirm-reset;
-                        reset-app => { root.reset-app(); }
-                        cancel-reset => { root.confirm-reset = false; }
-                        connect => { root.connect-simplefin(); }
-                        disconnect => { root.disconnect-simplefin(); }
-                        open-bridge => { root.open-bridge(); }
-                        backup-passphrase <=> root.backup-passphrase;
-                        include-connection <=> root.include-connection;
-                        import-pending: root.import-pending;
-                        export-backup => { root.export-backup(); }
-                        import-backup => { root.import-backup(); }
-                        confirm-import => { root.confirm-import(); }
-                        cancel-import => { root.cancel-import(); }
+                    Rectangle {
+                        vertical-stretch: 1;
+                        Dashboard {
+                            width: parent.width;
+                            height: parent.height;
+                            visible: root.panel == "dash";
+                            month-label: root.month-label;
+                            month-can-next: root.month-can-next;
+                            spending: root.spending;
+                            income: root.income;
+                            outflow: root.outflow;
+                            net: root.net;
+                            net-negative: root.cashflow-negative;
+                            accounts: root.dash-accounts;
+                            net-worth: root.net-worth;
+                            net-worth-negative: root.net-negative;
+                            recent: root.recent;
+                            month-prev => { root.month-prev(); }
+                            month-next => { root.month-next(); }
+                            month-today => { root.month-today(); }
+                            open-category(id) => { root.open-category(id); }
+                            open-account(id) => { root.open-account(id); }
+                            open-txn(id) => { root.open-txn(id); }
+                            all-transactions => { root.all-transactions(); }
+                        }
+                        AccountsPanel {
+                            width: parent.width;
+                            height: parent.height;
+                            visible: root.panel == "accts";
+                            rows: root.account-rows;
+                            busy: root.busy;
+                            net-worth: root.net-worth-chart;
+                            net-points: root.net-points;
+                            // The account list keeps most of a small window.
+                            plot-height: clamp(root.height * 0.16, 70px, 150px);
+                            net-range <=> root.net-range;
+                            net-range-changed => { root.net-range-changed(); }
+                            link-bank => { root.link-bank(); }
+                            import-file => { root.import-file(""); }
+                            sync-now => { root.sync-now(); }
+                            relink(id) => { root.relink(id); }
+                            toggle-hidden(id) => { root.toggle-hidden(id); }
+                            import-into(id) => { root.import-file(id); }
+                        }
+                        txns-panel := TransactionsPanel {
+                            width: parent.width;
+                            height: parent.height;
+                            visible: root.panel == "txns";
+                            rows: root.txns;
+                            account-names: root.account-names;
+                            category-filter-names: root.category-filter-names;
+                            account-filter <=> root.account-filter;
+                            category-filter <=> root.category-filter;
+                            search <=> root.search;
+                            month-label: root.txn-month-label;
+                            month-can-next: root.txn-month-can-next;
+                            all-dates: root.txn-all-dates;
+                            footer: root.txn-footer;
+                            learn-visible: root.learn-visible;
+                            learn-text: root.learn-text;
+                            learn-count: root.learn-count;
+                            filters-changed => { root.txn-filters-changed(); }
+                            month-prev => { root.txn-month-prev(); }
+                            month-next => { root.txn-month-next(); }
+                            month-today => { root.txn-month-today(); }
+                            open-txn(id) => { root.open-txn(id); }
+                            pick-category(id) => { root.pick-category(id); }
+                            learn-accept => {
+                                root.learn-accept();
+                                root.take-keys();
+                            }
+                            learn-dismiss => {
+                                root.learn-dismiss();
+                                root.take-keys();
+                            }
+                        }
+                        RulesPanel {
+                            width: parent.width;
+                            height: parent.height;
+                            visible: root.panel == "rules";
+                            rules: root.rules;
+                            category-names: root.rule-category-names;
+                            pattern <=> root.rule-pattern;
+                            rule-category <=> root.rule-category;
+                            category-name <=> root.category-name;
+                            category-pick <=> root.category-pick;
+                            category-kind <=> root.category-kind;
+                            confirm-rule <=> root.confirm-rule;
+                            category-custom: root.category-custom;
+                            confirm-delete: root.confirm-delete-category;
+                            delete-text: root.delete-category-text;
+                            category-picked => { root.category-picked(); }
+                            delete-category => {
+                                // Once it is deleted, the button stands for another category.
+                                if (root.confirm-delete-category) { root.take-keys(); }
+                                root.delete-category();
+                            }
+                            cancel-delete => {
+                                root.confirm-delete-category = false;
+                                root.take-keys();
+                            }
+                            add-rule => { root.add-rule(); }
+                            delete-rule(id) => {
+                                root.delete-rule(id);
+                                root.take-keys();
+                            }
+                            reapply => { root.reapply-rules(); }
+                            add-category => { root.add-category(); }
+                            pick-icon => { root.pick-icon(); }
+                            rename-category => { root.rename-category(); }
+                        }
+                        WelcomePanel {
+                            width: parent.width;
+                            height: parent.height;
+                            visible: root.panel == "welcome";
+                            setup-token <=> root.setup-token;
+                            backup-passphrase <=> root.backup-passphrase;
+                            import-pending: root.import-pending;
+                            busy: root.busy;
+                            connect => { root.connect-simplefin(); }
+                            open-bridge => { root.open-bridge(); }
+                            import-backup => { root.import-backup(); }
+                            confirm-import => { root.confirm-import(); }
+                            cancel-import => { root.cancel-import(); }
+                            skip => { root.go("dash"); }
+                        }
+                        SettingsPanel {
+                            width: parent.width;
+                            height: parent.height;
+                            visible: root.panel == "set";
+                            setup-token <=> root.setup-token;
+                            connected: root.sfin-connected;
+                            confirm-disconnect: root.confirm-disconnect;
+                            busy: root.busy;
+                            interval-index <=> root.interval-index;
+                            data-dir: root.data-dir;
+                            sync-modes: root.sync-modes;
+                            sync-mode-index <=> root.sync-mode-index;
+                            this-device: root.this-device;
+                            change-sync-mode(index) => { root.change-sync-mode(index); }
+                            cloud-on: root.cloud-on;
+                            cloud-account: root.cloud-account;
+                            cloud-status: root.cloud-status;
+                            cloud-error: root.cloud-error;
+                            cloud-syncing: root.cloud-syncing;
+                            connect-nextcloud => { root.connect-nextcloud(); }
+                            cloud-sync-now => { root.cloud-sync-now(); }
+                            change-cloud-folder => { root.change-cloud-folder(); }
+                            stop-cloud-sync => { root.stop-cloud-sync(); }
+                            interval-changed => { root.interval-changed(); }
+                            export-csv => { root.export-csv(); }
+                            open-data-folder => { root.open-data-folder(); }
+                            confirm-reset: root.confirm-reset;
+                            reset-app => { root.reset-app(); }
+                            cancel-reset => {
+                                root.confirm-reset = false;
+                                root.take-keys();
+                            }
+                            connect => { root.connect-simplefin(); }
+                            disconnect => { root.disconnect-simplefin(); }
+                            open-bridge => { root.open-bridge(); }
+                            backup-passphrase <=> root.backup-passphrase;
+                            include-connection <=> root.include-connection;
+                            import-pending: root.import-pending;
+                            exporting: root.exporting;
+                            export-backup => { root.export-backup(); }
+                            import-backup => { root.import-backup(); }
+                            confirm-import => {
+                                root.confirm-import();
+                                root.take-keys();
+                            }
+                            cancel-import => {
+                                root.cancel-import();
+                                root.take-keys();
+                            }
+                        }
                     }
                 }
             }
         }
-    }
 
-    if root.dialog == "category" || root.dialog == "icon": PickerDialog {
-        title: root.picker-title;
-        close => { root.dialog = ""; }
-        GlassField {
-            placeholder: root.dialog == "icon" ? "Search icons" : "Search or create a category";
-            text <=> root.picker-query;
-            edited => { root.picker-query-changed(); }
-            accepted => { root.picker-accept(); }
-            init => { self.focus(); }
-        }
-        ListView {
-            height: min(300px, root.height / 2);
-            for row in root.picker-rows: VerticalLayout {
-                if row.header: SectionHeader {
-                    height: 28px;
-                    text: row.label;
+        if root.dialog == "category" || root.dialog == "icon": PickerDialog {
+            title: root.picker-title;
+            close => { root.picker-closed(); }
+            // Before the search field, where Up and Down move the cursor.
+            capture-key-pressed(event) => {
+                if (event.text == Key.UpArrow) {
+                    root.picker-move(-1);
+                    return accept;
                 }
-                if !row.header: GlassButton {
-                    list-row: true;
-                    text: row.label;
-                    active: row.selected;
-                    clicked => { root.picker-choose(row.index); }
+                if (event.text == Key.DownArrow) {
+                    root.picker-move(1);
+                    return accept;
+                }
+                return reject;
+            }
+            GlassField {
+                placeholder: root.dialog == "icon" ? "Search icons" : "Search or create a category";
+                text <=> root.picker-query;
+                edited => { root.picker-query-changed(); }
+                accepted => { root.picker-accept(); }
+                init => { self.focus(); }
+            }
+            picker-list := ListView {
+                height: min(300px, root.height / 2);
+                property <int> highlight: root.picker-highlight;
+                changed highlight => {
+                    if (self.highlight >= 0) { self.ensure-row-visible(self.highlight, ScrollBehavior.instant); }
+                }
+                init => {
+                    if (root.picker-current >= 0) { self.ensure-row-visible(root.picker-current, ScrollBehavior.instant); }
+                }
+                for row[i] in root.picker-rows: VerticalLayout {
+                    height: 32px;
+                    if row.header: SectionHeader { text: row.label; }
+                    if !row.header: GlassButton {
+                        list-row: true;
+                        text: row.label;
+                        active: row.selected;
+                        highlighted: i == root.picker-highlight;
+                        clicked => { root.picker-choose(row.index); }
+                    }
                 }
             }
+            if root.dialog == "category" && root.picker-query == "": SectionHeader {
+                text: "Automatic lets your rules and the built-in ones decide.";
+            }
+            if root.picker-can-create: GlassButton {
+                text: "Create category";
+                clicked => { root.picker-create(); }
+            }
         }
-        if root.picker-can-create: GlassButton {
-            text: "Create category";
-            clicked => { root.picker-create(); }
-        }
-    }
 
-    if root.dialog == "nextcloud" || root.dialog == "cloud-folder": PickerDialog {
-        title: root.dialog == "nextcloud" ? "Connect Nextcloud" : "Change sync folder";
-        // A stray click must not cancel a sign-in that waits on the browser.
-        scrim-closes: !root.nc-waiting;
-        close => { root.nextcloud-cancel(); }
-        if root.dialog == "nextcloud": GlassField {
-            placeholder: "Server, such as cloud.example.com";
-            text <=> root.nc-server;
-            accepted => { root.nextcloud-sign-in(); }
-            init => { self.focus(); }
+        if root.dialog == "txn": TxnDialog {
+            txn: root.details;
+            note <=> root.details-note;
+            note-saved <=> root.details-note-saved;
+            error: root.dialog-error;
+            offer: root.details-offer;
+            offer-text: root.learn-text;
+            offer-count: root.learn-count;
+            close => { root.details-closed(); }
+            pick-category => { root.details-pick-category(); }
+            save-note => { root.details-save-note(); }
+            offer-accept => { root.learn-accept(); }
+            offer-dismiss => { root.learn-dismiss(); }
         }
-        GlassField {
-            placeholder: "Sync folder";
-            text <=> root.nc-folder;
-            init => {
-                if (root.dialog == "cloud-folder") { self.focus(); }
+
+        if root.dialog == "nextcloud" || root.dialog == "cloud-folder": PickerDialog {
+            title: root.dialog == "nextcloud" ? "Connect Nextcloud" : "Change sync folder";
+            // A stray click must not cancel a sign-in that waits on the browser.
+            scrim-closes: !root.nc-waiting;
+            close => { root.nextcloud-cancel(); }
+            if root.dialog == "nextcloud": GlassField {
+                placeholder: "Server, such as cloud.example.com";
+                text <=> root.nc-server;
+                accepted => { root.nextcloud-sign-in(); }
+                init => { self.focus(); }
             }
-            accepted => {
-                if (root.dialog == "nextcloud") { root.nextcloud-sign-in(); }
-                else { root.save-cloud-folder(); }
+            GlassField {
+                placeholder: "Sync folder";
+                text <=> root.nc-folder;
+                init => {
+                    if (root.dialog == "cloud-folder") { self.focus(); }
+                }
+                accepted => {
+                    if (root.dialog == "nextcloud") { root.nextcloud-sign-in(); }
+                    else { root.save-cloud-folder(); }
+                }
             }
-        }
-        Label {
-            text: root.nc-waiting ? "Grant access in your browser." : "Use the same Nextcloud folder on each device.";
-            color: Theme.muted;
-            font-size: Theme.control-size;
-        }
-        if root.dialog-error != "": Label {
-            text: root.dialog-error;
-            color: Theme.warning;
-            wrap: word-wrap;
-        }
-        GlassButton {
-            active: true;
-            text: root.dialog == "nextcloud" ? "Sign in" : "Save folder";
-            enabled: !root.nc-waiting;
-            clicked => {
-                if (root.dialog == "nextcloud") { root.nextcloud-sign-in(); }
-                else { root.save-cloud-folder(); }
+            Label {
+                text: root.nc-waiting ? "Grant access in your browser." : "Use the same Nextcloud folder on each device.";
+                color: Theme.muted;
+                font-size: Theme.control-size;
+            }
+            if root.dialog-error != "": Label {
+                text: root.dialog-error;
+                color: Theme.warning;
+                wrap: word-wrap;
+            }
+            GlassButton {
+                active: true;
+                text: root.dialog == "nextcloud" ? "Sign in" : "Save folder";
+                enabled: !root.nc-waiting;
+                clicked => {
+                    if (root.dialog == "nextcloud") { root.nextcloud-sign-in(); }
+                    else { root.save-cloud-folder(); }
+                }
             }
         }
     }

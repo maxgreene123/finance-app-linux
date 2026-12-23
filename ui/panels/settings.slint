@@ -60,12 +60,13 @@ export component SettingsPanel {
     callback cloud-sync-now();
     callback change-cloud-folder();
     callback stop-cloud-sync();
-    callback save();
+    callback interval-changed();
     callback export-csv();
     callback open-data-folder();
     in property <bool> confirm-reset;
     callback reset-app();
     callback cancel-reset();
+    in property <bool> exporting;
     callback export-backup();
     callback import-backup();
     callback confirm-import();
@@ -89,6 +90,7 @@ export component SettingsPanel {
                     if root.connected: GlassButton {
                         text: root.confirm-disconnect ? "Confirm disconnect" : "Disconnect";
                         color: root.confirm-disconnect ? Theme.error : Theme.text;
+                        confirming: root.confirm-disconnect;
                         clicked => { root.disconnect(); }
                     }
                 }
@@ -119,11 +121,7 @@ export component SettingsPanel {
                         width: 220px;
                         model: ["Off", "Every hour", "Every 6 hours", "Every 12 hours", "Every 24 hours"];
                         current-index <=> root.interval-index;
-                    }
-                    GlassButton {
-                        active: true;
-                        text: "Save sync setting";
-                        clicked => { root.save(); }
+                        selected => { root.interval-changed(); }
                     }
                 }
             }
@@ -221,7 +219,8 @@ export component SettingsPanel {
                     }
                     Rectangle { horizontal-stretch: 1; }
                     GlassButton {
-                        text: "Export backup";
+                        text: root.exporting ? "Exporting…" : "Export backup";
+                        enabled: !root.exporting;
                         clicked => { root.export-backup(); }
                     }
                     GlassButton {
@@ -263,6 +262,7 @@ export component SettingsPanel {
                     GlassButton {
                         text: root.confirm-reset ? "Yes, delete all data" : "Reset app";
                         color: root.confirm-reset ? Theme.error : Theme.text;
+                        confirming: root.confirm-reset;
                         enabled: !root.busy;
                         clicked => { root.reset-app(); }
                     }

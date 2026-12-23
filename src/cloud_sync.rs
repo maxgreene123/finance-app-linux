@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
-use rusqlite::Connection;
+use rusqlite::{Connection, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
 use crate::model::*;
@@ -141,10 +141,36 @@ impl Config {
 
     /// A missing or unreadable file means sync is off.
     pub fn load(data_dir: &Path) -> Config {
-        std::fs::read(Config::path(data_dir))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+        Config::read(data_dir).ok().flatten().unwrap_or_default()
+    }
+
+    /// `load` for the window. A new device id is saved, or it would be another one at every
+    /// launch. Returns what to tell the user if the settings are there but can't be read.
+    pub fn open(data_dir: &Path) -> (Config, Option<anyhow::Error>) {
+        let config = match Config::read(data_dir) {
+            Ok(Some(config)) => return (config, None),
+            Ok(None) => Config::default(),
+            Err(e) => {
+                let e = e.context(
+                    "Sync between devices is off, because its settings could not be read. \
+                     Connect Nextcloud again in [SETTINGS]",
+                );
+                return (Config::default(), Some(e));
+            }
+        };
+        let saved = config.save(data_dir);
+        (config, saved.err())
+    }
+
+    fn read(data_dir: &Path) -> Result<Option<Config>> {
+        let path = Config::path(data_dir);
+        let bytes = match std::fs::read(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            read => read.with_context(|| format!("reading {}", path.display()))?,
+        };
+        let config = serde_json::from_slice(&bytes)
+            .with_context(|| format!("reading {}", path.display()))?;
+        Ok(Some(config))
     }
 
     /// Written to a temporary file first, so a crash never leaves half a file.
@@ -206,7 +232,7 @@ pub(crate) fn set_category_icons(
 }
 
 pub fn set_icon(conn: &Connection, name: &str, symbol: Option<&str>) -> Result<()> {
-    let tx = conn.unchecked_transaction()?;
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     let mut icons = category_icons(&tx)?;
     if let Some(symbol) = symbol {
         icons.insert(name.to_string(), symbol.to_string());
@@ -373,7 +399,7 @@ pub fn apply(conn: &Connection, changes: &Changes) -> Result<()> {
     if changes.is_empty() {
         return Ok(());
     }
-    let tx = conn.unchecked_transaction()?;
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     let mut ids: HashMap<String, i64> = HashMap::new();
     for c in db::categories(&tx)? {
         ids.entry(c.name).or_insert(c.id);
@@ -397,12 +423,7 @@ pub fn apply(conn: &Connection, changes: &Changes) -> Result<()> {
         if let Some(id) = ids.get(name) {
             return Ok(*id);
         }
-        // A built-in that was renamed here keeps its kind when another device still uses it.
-        let kind = db::DEFAULT_CATEGORIES
-            .iter()
-            .find(|(n, _)| *n == name)
-            .map_or(CategoryKind::Expense, |(_, kind)| *kind);
-        let id = db::add_category(&tx, name, kind)?;
+        let id = db::add_category(&tx, name, db::missing_kind(&tx, name)?)?;
         ids.insert(name.to_string(), id);
         Ok(id)
     };
@@ -443,6 +464,7 @@ pub fn apply(conn: &Connection, changes: &Changes) -> Result<()> {
                 .iter()
                 .any(|(default, _)| *default == name)
         {
+            db::remember_kind(&tx, name)?;
             tx.execute(
                 &format!("DELETE FROM categories WHERE {UNUSED_CATEGORY}"),
                 [name],
@@ -480,9 +502,43 @@ fn record_at(conn: &Connection, config: &mut Config, now: f64) -> Result<BTreeMa
         .observed
         .retain(|key, _| !missing.contains(key));
     let local = snapshot(conn)?;
+    keep_moved_choices(conn, &mut config.state, &local, &missing)?;
     stamp_edits(&mut config.state, &local, &config.device, now);
     config.state.observed = local.clone();
     Ok(local)
+}
+
+/// A choice that a bank sync moved here from a transaction now gone wasn't made
+/// now. It keeps the time it was made, or it would beat a later choice made for
+/// the new transaction on another device.
+fn keep_moved_choices(
+    conn: &Connection,
+    state: &mut State,
+    local: &BTreeMap<String, String>,
+    gone: &HashSet<String>,
+) -> Result<()> {
+    if gone.is_empty() {
+        return Ok(());
+    }
+    let mut moved = BTreeMap::new();
+    for (key, value) in local {
+        let Some(id) = key.strip_prefix("txn:") else {
+            continue;
+        };
+        if state.observed.contains_key(key) {
+            continue;
+        }
+        if let Some(from) = db::moved_from(conn, id)?.map(|old| format!("txn:{old}"))
+            && gone.contains(&from)
+            && let Some(entry) = state.entries.get(&from)
+            && entry.value.as_ref() == Some(value)
+        {
+            moved.insert(key.clone(), entry.clone());
+            state.observed.insert(key.clone(), value.clone());
+        }
+    }
+    merge_entries(&mut state.entries, &moved);
+    Ok(())
 }
 
 /// One merge against the other devices' files: records local changes, applies
@@ -660,6 +716,13 @@ mod tests {
     fn choose(conn: &Connection, id: &str, category: &str) {
         let category = db::category_id(conn, category).unwrap().unwrap();
         db::set_txn_category(conn, id, Some(category), CategorySource::User).unwrap();
+    }
+
+    /// As `sync::apply` does when a hold posts under another id.
+    fn post(conn: &Connection, hold: &str, posted: &str) {
+        let hold = db::txn(conn, hold).unwrap().unwrap();
+        db::move_txn_category(conn, &hold, posted).unwrap();
+        db::delete_txn(conn, &hold.id).unwrap();
     }
 
     fn peer(entries: &[(&str, Option<&str>, f64)]) -> SyncFile {
@@ -1074,6 +1137,20 @@ mod tests {
     }
 
     #[test]
+    fn device_id_stays_and_damaged_settings_are_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let (first, problem) = Config::open(dir.path());
+        assert!(problem.is_none());
+        assert_eq!(Config::open(dir.path()).0.device, first.device);
+        std::fs::write(Config::path(dir.path()), "{").unwrap();
+        let (config, problem) = Config::open(dir.path());
+        assert!(config.nextcloud.is_none());
+        assert!(problem.unwrap().to_string().contains("Sync between"));
+        // Left as it is until sync is set up again.
+        assert_eq!(std::fs::read(Config::path(dir.path())).unwrap(), b"{");
+    }
+
+    #[test]
     fn remote_names_are_trimmed_before_lookup() {
         let conn = db::open_in_memory().unwrap();
         let id = db::add_category(&conn, "Coffee", CategoryKind::Expense).unwrap();
@@ -1112,5 +1189,128 @@ mod tests {
         let category = categories.iter().find(|c| Some(c.id) == t.category_id);
         assert_eq!(category.unwrap().kind, CategoryKind::Income);
         assert_eq!(category.unwrap().name, "Income");
+    }
+
+    #[test]
+    fn choice_moved_from_a_hold_does_not_beat_a_later_one_for_the_posted_row() {
+        let conn = db::open_in_memory().unwrap();
+        let mut config = Config::for_device("A".into());
+        add_txn(&conn, "hold");
+        choose(&conn, "hold", "Dining");
+        record_at(&conn, &mut config, 1000.0).unwrap();
+
+        add_txn(&conn, "posted");
+        post(&conn, "hold", "posted");
+        // The other device got the posted row first, and its choice was changed there.
+        let files = [peer(&[("txn:posted", Some("Travel"), 2000.0)])];
+        let (file, _) = sync_with(&conn, &mut config, &files).unwrap();
+        assert_eq!(snapshot(&conn).unwrap(), map(&[("txn:posted", "Travel")]));
+        assert_eq!(
+            file.unwrap().entries["txn:posted"],
+            entry(Some("Travel"), 2000.0, "PEER")
+        );
+    }
+
+    #[test]
+    fn choice_moved_from_a_hold_is_shared() {
+        let conn = db::open_in_memory().unwrap();
+        let mut config = Config::for_device("A".into());
+        add_txn(&conn, "hold");
+        choose(&conn, "hold", "Dining");
+        record_at(&conn, &mut config, 1000.0).unwrap();
+        for id in ["posted", "other"] {
+            add_txn(&conn, id);
+        }
+        post(&conn, "hold", "posted");
+        choose(&conn, "other", "Gas");
+        record_at(&conn, &mut config, 3000.0).unwrap();
+        let entries = &config.state.entries;
+        assert_eq!(entries["txn:posted"], entry(Some("Dining"), 1000.0, "A"));
+        assert_eq!(entries["txn:other"], entry(Some("Gas"), 3000.0, "A"));
+
+        // Changing it afterwards is an edit.
+        choose(&conn, "posted", "Travel");
+        record_at(&conn, &mut config, 4000.0).unwrap();
+        let entries = &config.state.entries;
+        assert_eq!(entries["txn:posted"], entry(Some("Travel"), 4000.0, "A"));
+    }
+
+    #[test]
+    fn choice_made_now_is_not_taken_for_one_moved_from_a_hold() {
+        // The same category as the hold's, picked after an older choice was cleared here.
+        let conn = db::open_in_memory().unwrap();
+        let mut config = Config::for_device("A".into());
+        for id in ["hold", "t1", "posted"] {
+            add_txn(&conn, id);
+        }
+        choose(&conn, "hold", "Dining");
+        record_at(&conn, &mut config, 1000.0).unwrap();
+        choose(&conn, "t1", "Gas");
+        record_at(&conn, &mut config, 2000.0).unwrap();
+        db::set_txn_category(&conn, "t1", None, CategorySource::None).unwrap();
+        record_at(&conn, &mut config, 2500.0).unwrap();
+        post(&conn, "hold", "posted");
+        choose(&conn, "t1", "Dining");
+        sync_with(&conn, &mut config, &[]).unwrap();
+        let both = map(&[("txn:posted", "Dining"), ("txn:t1", "Dining")]);
+        assert_eq!(snapshot(&conn).unwrap(), both);
+        assert_eq!(config.state.entries["txn:posted"].time, 1000.0);
+
+        // Picked again for the posted row itself, after another device's choice.
+        let conn = db::open_in_memory().unwrap();
+        let mut config = Config::for_device("A".into());
+        for id in ["hold", "posted"] {
+            add_txn(&conn, id);
+        }
+        choose(&conn, "hold", "Dining");
+        record_at(&conn, &mut config, 1000.0).unwrap();
+        post(&conn, "hold", "posted");
+        choose(&conn, "posted", "Dining");
+        let files = [peer(&[("txn:posted", Some("Travel"), 2000.0)])];
+        sync_with(&conn, &mut config, &files).unwrap();
+        assert_eq!(snapshot(&conn).unwrap(), map(&[("txn:posted", "Dining")]));
+    }
+
+    #[test]
+    fn holds_with_one_category_each_keep_their_own_time() {
+        let conn = db::open_in_memory().unwrap();
+        let mut config = Config::for_device("A".into());
+        for id in ["hold1", "hold2", "posted1", "posted2"] {
+            add_txn(&conn, id);
+        }
+        choose(&conn, "hold1", "Dining");
+        record_at(&conn, &mut config, 1000.0).unwrap();
+        choose(&conn, "hold2", "Dining");
+        record_at(&conn, &mut config, 2000.0).unwrap();
+        post(&conn, "hold1", "posted1");
+        post(&conn, "hold2", "posted2");
+        record_at(&conn, &mut config, 3000.0).unwrap();
+        let time = |key: &str| config.state.entries[key].time;
+        assert_eq!((time("txn:posted1"), time("txn:posted2")), (1000.0, 2000.0));
+    }
+
+    #[test]
+    fn edits_wait_for_a_bank_sync_that_is_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db::db_path(dir.path());
+        let conn = db::open(&path).unwrap();
+        add_txn(&conn, "t1");
+        let choice: Changes = [("txn:t1".into(), Some("Dining".into()))].into();
+        let edits: [&dyn Fn() -> Result<()>; 2] =
+            [&|| set_icon(&conn, "Dining", Some("fork.knife")), &|| {
+                apply(&conn, &choice)
+            }];
+        for edit in edits {
+            let bank = db::open(&path).unwrap();
+            bank.execute_batch("BEGIN IMMEDIATE; UPDATE accounts SET balance_cents = 1")
+                .unwrap();
+            let sync = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                bank.execute_batch("COMMIT").unwrap();
+            });
+            let result = edit();
+            sync.join().unwrap();
+            result.unwrap();
+        }
     }
 }

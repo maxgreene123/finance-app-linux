@@ -1,8 +1,9 @@
 import { Theme } from "../theme.slint";
 import { Label } from "label.slint";
+import { ClickRow } from "click-row.slint";
 
 // Category spending row; bar styled like MeterTile.qml.
-export component SpendBar {
+export component SpendBar inherits ClickRow {
     in property <string> category;
     in property <string> amount;
     in property <float> fraction;

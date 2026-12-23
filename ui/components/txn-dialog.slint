@@ -1,0 +1,113 @@
+import { Theme } from "../theme.slint";
+import { TxnDetails } from "../types.slint";
+import { Label, SectionHeader } from "label.slint";
+import { GlassButton } from "glass-button.slint";
+import { GlassField } from "glass-field.slint";
+import { PickerDialog } from "picker-dialog.slint";
+
+component Detail inherits HorizontalLayout {
+    in property <string> name;
+    in property <string> value;
+    in property <color> color: Theme.text;
+
+    spacing: 12px;
+    Label {
+        width: 120px;
+        text: root.name;
+        color: Theme.muted;
+        font-size: Theme.control-size;
+        vertical-alignment: top;
+    }
+    Label {
+        text: root.value;
+        color: root.color;
+        font-size: Theme.control-size;
+        horizontal-stretch: 1;
+        wrap: word-wrap;
+        vertical-alignment: top;
+    }
+}
+
+// Everything about one transaction, with its category and note to change.
+export component TxnDialog inherits PickerDialog {
+    in property <TxnDetails> txn;
+    in-out property <string> note;
+    in-out property <bool> note-saved;
+    in property <string> error;
+    in property <bool> offer;
+    in property <string> offer-text;
+    in property <string> offer-count;
+    callback pick-category();
+    callback save-note();
+    callback offer-accept();
+    callback offer-dismiss();
+
+    title: root.txn.name;
+    // Takes the keys from the panel behind, without a cursor in the note.
+    init => { self.focus(); }
+
+    Label {
+        text: root.txn.amount;
+        color: root.txn.inflow ? Theme.success : Theme.text;
+        font-size: 22px;
+        font-weight: 700;
+    }
+    VerticalLayout {
+        spacing: 6px;
+        Detail { name: "Date"; value: root.txn.date; }
+        Detail { name: "Account"; value: root.txn.account; }
+        Detail { name: "Bank"; value: root.txn.bank; }
+        Detail { name: "Bank's text"; value: root.txn.description; }
+        Detail { name: "Status"; value: root.txn.status; }
+        if root.txn.transfer != "": Detail { name: "Transfer"; value: root.txn.transfer; }
+        HorizontalLayout {
+            spacing: 12px;
+            Label {
+                width: 120px;
+                text: "Category";
+                color: Theme.muted;
+                font-size: Theme.control-size;
+            }
+            GlassButton {
+                small: true;
+                text: root.txn.category;
+                color: root.txn.uncategorized ? Theme.warning : Theme.text;
+                clicked => { root.pick-category(); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+        }
+        Detail { name: "Set by"; value: root.txn.set-by; }
+    }
+    if root.offer: VerticalLayout {
+        spacing: 8px;
+        GlassButton {
+            active: true;
+            text: root.offer-text;
+            clicked => { root.offer-accept(); }
+        }
+        HorizontalLayout {
+            spacing: 10px;
+            GlassButton {
+                text: "Just this one";
+                clicked => { root.offer-dismiss(); }
+            }
+            SectionHeader {
+                text: root.offer-count;
+                horizontal-stretch: 1;
+            }
+        }
+    }
+    VerticalLayout {
+        spacing: 4px;
+        GlassField {
+            placeholder: "Add a note";
+            text <=> root.note;
+            edited => { root.note-saved = false; }
+            accepted => { root.save-note(); }
+        }
+        SectionHeader {
+            text: root.error != "" ? root.error : root.note-saved ? "Saved" : "Enter or closing saves the note";
+            color: root.error != "" ? Theme.warning : Theme.muted;
+        }
+    }
+}

@@ -8,16 +8,33 @@ export component GlassButton {
     in property <bool> active;
     in property <bool> flat;
     in property <bool> list-row;
+    // Where the arrow keys are in a list.
+    in property <bool> highlighted;
     in property <bool> enabled: true;
+    // The next click confirms what the last one started. A double click must not do both.
+    in property <bool> confirming;
     in property <bool> bold;
     in property <color> color: Theme.text;
     callback clicked;
 
     property <length> size: root.small ? 26px : 32px;
     property <length> pad: (root.list-row || root.small) ? 12px : 14px;
+    property <bool> settling;
+    changed confirming => { root.settling = root.confirming; }
+    function press() {
+        if (root.enabled && !root.settling) { root.clicked(); }
+    }
+    Timer {
+        interval: 500ms;
+        running: root.settling;
+        triggered => { root.settling = false; }
+    }
+
     min-height: root.size;
     vertical-stretch: 0;
-    preferred-width: label.preferred-width + 2 * root.pad;
+    // Slint can keep the width of an earlier, shorter text. The font is monospaced, 0.6 of
+    // its size wide.
+    preferred-width: max(label.preferred-width, root.text.character-count * 0.6 * Theme.control-size) + 2 * root.pad;
     min-width: label.min-width + 2 * root.pad;
     horizontal-stretch: root.list-row ? 1 : 0;
     opacity: root.enabled ? 1 : 0.4;
@@ -27,9 +44,9 @@ export component GlassButton {
         y: (parent.height - root.size) / 2;
         height: root.size;
         border-radius: root.list-row ? Theme.row-radius : self.height / 2;
-        background: root.active ? Theme.accent : touch.pressed ? Theme.tile-pressed : touch.has-hover ? Theme.tile-hover : (root.flat || root.list-row) ? transparent : Theme.tile;
-        border-width: focus.has-focus ? 1px : 0px;
-        border-color: Theme.accent-on-glass;
+        background: root.active ? Theme.accent : touch.pressed ? Theme.tile-pressed : (touch.has-hover || root.highlighted) ? Theme.tile-hover : (root.flat || root.list-row) ? transparent : Theme.tile;
+        border-width: focus.has-focus || root.highlighted ? 1px : 0px;
+        border-color: root.active && root.highlighted ? Theme.text : Theme.accent-on-glass;
     }
 
     label := Text {
@@ -50,7 +67,8 @@ export component GlassButton {
         enabled: root.enabled;
         key-pressed(event) => {
             if (event.text == Key.Return || event.text == " ") {
-                root.clicked();
+                // Holding the key down is one click: the button can mean something else by now.
+                if (!event.repeat) { root.press(); }
                 return accept;
             }
             return reject;
@@ -60,8 +78,6 @@ export component GlassButton {
     touch := TouchArea {
         enabled: root.enabled;
         mouse-cursor: pointer;
-        clicked => {
-            root.clicked();
-        }
+        clicked => { root.press(); }
     }
 }

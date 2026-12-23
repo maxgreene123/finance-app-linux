@@ -1,0 +1,107 @@
+import { Theme } from "../theme.slint";
+import { ChartPoint, NetWorth } from "../types.slint";
+import { Label, TileTitle, SectionHeader } from "label.slint";
+import { GlassButton } from "glass-button.slint";
+import { GlassTile } from "glass-tile.slint";
+
+component Dot inherits Rectangle {
+    width: 8px;
+    height: 8px;
+    border-radius: 4px;
+    background: Theme.accent-on-glass;
+}
+
+// Net worth over time. Pointing at the chart shows that day instead of today.
+export component NetWorthTile inherits GlassTile {
+    in property <NetWorth> net-worth;
+    in property <[ChartPoint]> points;
+    in property <length> plot-height;
+    in-out property <int> range;
+    callback range-changed();
+
+    property <int> last: root.points.length - 1;
+    property <bool> drawn: root.net-worth.line != "";
+    property <bool> pointing: touch.has-hover && root.drawn;
+    property <int> pointed: clamp(round(touch.mouse-x / plot.width * root.last), 0, root.last);
+
+    spacing: 6px;
+    HorizontalLayout {
+        height: 26px;
+        spacing: 12px;
+        TileTitle { text: "Net worth"; }
+        Label {
+            text: root.pointing ? root.points[root.pointed].value : root.net-worth.value;
+            font-weight: 700;
+        }
+        Label {
+            horizontal-stretch: 1;
+            text: root.pointing ? root.points[root.pointed].date : root.net-worth.change;
+            color: root.pointing || root.net-worth.change == "No change" ? Theme.muted : root.net-worth.down ? Theme.error : Theme.success;
+            font-size: Theme.control-size;
+        }
+        HorizontalLayout {
+            spacing: 2px;
+            // The order of ChartRange::ALL.
+            for name[i] in ["1W", "1M", "3M", "YTD", "1Y"]: GlassButton {
+                small: true;
+                flat: true;
+                active: root.range == i;
+                text: name;
+                clicked => {
+                    root.range = i;
+                    root.range-changed();
+                }
+            }
+        }
+    }
+    plot := Rectangle {
+        height: root.plot-height;
+        if !root.drawn: Label {
+            text: "Not enough history for this range yet. Each sync adds a day.";
+            color: Theme.muted;
+            font-size: Theme.control-size;
+            horizontal-alignment: center;
+        }
+        if root.drawn: Path {
+            commands: root.net-worth.area;
+            viewbox-width: 1;
+            viewbox-height: 1;
+            fit: fill;
+            fill: @linear-gradient(180deg, Theme.accent-on-glass.with-alpha(0.22) 0%, Theme.accent-on-glass.with-alpha(0.02) 100%);
+        }
+        Rectangle {
+            y: parent.height - 1px;
+            height: 1px;
+            background: Theme.tile-border;
+        }
+        if root.drawn: Path {
+            commands: root.net-worth.line;
+            viewbox-width: 1;
+            viewbox-height: 1;
+            fit: fill;
+            stroke: Theme.accent-on-glass;
+            stroke-width: 2px;
+            stroke-line-join: round;
+            stroke-line-cap: round;
+        }
+        if root.pointing: Rectangle {
+            x: root.pointed / root.last * (parent.width - 1px);
+            width: 1px;
+            background: Theme.border;
+        }
+        if root.drawn: Dot {
+            property <int> at: root.pointing ? root.pointed : root.last;
+            // Stays inside the tile at both ends.
+            x: clamp(self.at / root.last * parent.width - 4px, 0px, parent.width - 8px);
+            y: root.points[self.at].height * parent.height - 4px;
+        }
+        touch := TouchArea { }
+    }
+    HorizontalLayout {
+        SectionHeader {
+            text: root.drawn ? root.points[0].date : "";
+            horizontal-stretch: 1;
+        }
+        SectionHeader { text: root.drawn ? root.points[root.last].date : ""; }
+    }
+}

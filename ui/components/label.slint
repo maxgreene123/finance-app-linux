@@ -19,6 +19,15 @@ export component TileTitle inherits Text {
     vertical-alignment: center;
 }
 
+// On a transaction with a note.
+export component NoteMark inherits Text {
+    text: "\u{f249}";
+    color: Theme.muted;
+    font-family: Theme.family;
+    font-size: Theme.small-size;
+    vertical-alignment: center;
+}
+
 // Muted status line or column header.
 export component SectionHeader inherits Text {
     color: Theme.muted;

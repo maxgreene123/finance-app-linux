@@ -53,3 +53,12 @@ pub fn delete(key: &str) -> Result<()> {
         Err(e) => Err(e.into()),
     }
 }
+
+/// Fails if the keyring can't save a value. Reading isn't enough to tell: a locked
+/// keyring reads as empty.
+pub fn check() -> Result<()> {
+    const TEST: &str = "write_test";
+    set(TEST, "test")
+        .and_then(|()| delete(TEST))
+        .context("the system keyring must be unlocked to connect")
+}

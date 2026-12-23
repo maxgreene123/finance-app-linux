@@ -1,0 +1,22 @@
+import { Theme } from "../theme.slint";
+
+// A row that opens something when clicked: lit under the pointer.
+export component ClickRow inherits Rectangle {
+    in property <bool> enabled: true;
+    // How far the light reaches past the text.
+    in property <length> bleed: 8px;
+    callback clicked();
+
+    Rectangle {
+        x: -root.bleed;
+        width: parent.width + 2 * root.bleed;
+        border-radius: min(Theme.row-radius, self.height / 2);
+        background: touch.pressed ? Theme.tile-pressed : touch.has-hover ? Theme.tile-hover : transparent;
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+    @children
+}

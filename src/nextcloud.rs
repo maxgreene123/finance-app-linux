@@ -269,7 +269,7 @@ fn href_names(xml: &str) -> Vec<String> {
         .collect()
 }
 
-fn percent_decode(s: &str) -> String {
+pub(crate) fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -382,8 +382,13 @@ pub fn finish_login(
             folder: folder_path(folder),
         };
         let server = Nextcloud::new(account.clone(), result.app_password.clone())?;
-        if let Ok(id) = server.fetch_user_id() {
-            account.user_id = id;
+        match server.fetch_user_id() {
+            Ok(id) => account.user_id = id,
+            // The login name can be another one, and it would be saved for good.
+            Err(e) => {
+                server.revoke();
+                return Err(e.context("could not get your Nextcloud user id, connect again"));
+            }
         }
         return Ok(Some((account, result.app_password)));
     }
@@ -495,7 +500,8 @@ mod tests {
     }
 
     /// A WebDAV server with Nextcloud's replies, for one account "me" with
-    /// password "pw". Serves until the test ends.
+    /// password "pw". Approves every sign-in, and fails the first request for the
+    /// user id. Serves until the test ends.
     fn fake_server() -> String {
         use std::collections::BTreeMap;
         use std::io::{BufRead, BufReader, Read, Write};
@@ -510,6 +516,8 @@ mod tests {
                 use base64::Engine;
                 base64::engine::general_purpose::STANDARD.encode("me:pw")
             });
+            // The app password was deleted, and requests for the user id so far.
+            let (mut revoked, mut asked) = (false, 0);
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -540,10 +548,20 @@ mod tests {
                     parent.as_deref() == Some("/remote.php/dav/files/me")
                         || parent.as_ref().is_some_and(|p| files.get(p) == Some(&None))
                 };
-                let (status, reply): (u16, Vec<u8>) = if !authorized {
+                let (status, reply): (u16, Vec<u8>) = if path == "/login/poll" {
+                    revoked = false;
+                    (200, br#"{"loginName":"me","appPassword":"pw"}"#.to_vec())
+                } else if !authorized || revoked {
                     (401, Vec::new())
                 } else {
                     match method.as_str() {
+                        "GET" if path == "/ocs/v1.php/cloud/user?format=json" => {
+                            asked += 1;
+                            match asked {
+                                1 => (503, Vec::new()),
+                                _ => (200, br#"{"ocs":{"data":{"id":"my-id"}}}"#.to_vec()),
+                            }
+                        }
                         "MKCOL" if files.contains_key(&path) => (405, Vec::new()),
                         "MKCOL" if parent_ok(&files) => {
                             files.insert(path, None);
@@ -567,7 +585,10 @@ mod tests {
                             (207, (xml + "</d:multistatus>").into_bytes())
                         }
                         "PROPFIND" => (404, Vec::new()),
-                        "DELETE" => (200, Vec::new()),
+                        "DELETE" => {
+                            revoked = true;
+                            (200, Vec::new())
+                        }
                         _ => (400, Vec::new()),
                     }
                 };
@@ -624,5 +645,25 @@ mod tests {
 
         let wrong = Nextcloud::new(account(&server), "nope".into()).unwrap();
         assert_eq!(wrong.read("PC", false).unwrap_err().to_string(), SIGNED_OUT);
+    }
+
+    #[test]
+    fn sign_in_fails_without_the_user_id() {
+        let server = fake_server();
+        let flow = LoginFlow {
+            login: String::new(),
+            server: Url::parse(&server).unwrap(),
+            endpoint: format!("{server}/login/poll"),
+            token: "t".into(),
+        };
+        let finish = || finish_login(&flow, "", &AtomicBool::new(false));
+        let e = finish().unwrap_err();
+        assert!(format!("{e:#}").contains("HTTP 503"), "{e:#}");
+        // The new app password isn't left behind.
+        let unused = Nextcloud::new(account(&server), "pw".into()).unwrap();
+        assert_eq!(unused.read("PC", true).unwrap_err().to_string(), SIGNED_OUT);
+
+        let (account, _) = finish().unwrap().unwrap();
+        assert_eq!(account.user_id, "my-id");
     }
 }

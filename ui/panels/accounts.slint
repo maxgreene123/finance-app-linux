@@ -1,9 +1,10 @@
 import { ListView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
-import { AccountRow } from "../types.slint";
+import { AccountRow, ChartPoint, NetWorth } from "../types.slint";
 import { Label, TileTitle, SectionHeader } from "../components/label.slint";
 import { GlassButton } from "../components/glass-button.slint";
 import { GlassTile } from "../components/glass-tile.slint";
+import { NetWorthTile } from "../components/net-worth-tile.slint";
 
 component AccountLine {
     in property <AccountRow> line;
@@ -84,6 +85,11 @@ component AccountLine {
 export component AccountsPanel {
     in property <[AccountRow]> rows;
     in property <bool> busy;
+    in property <NetWorth> net-worth;
+    in property <[ChartPoint]> net-points;
+    in property <length> plot-height;
+    in-out property <int> net-range;
+    callback net-range-changed();
     callback link-bank();
     callback import-file();
     callback sync-now();
@@ -113,6 +119,14 @@ export component AccountsPanel {
                 }
                 Rectangle { horizontal-stretch: 1; }
             }
+        }
+        if root.rows.length > 0: NetWorthTile {
+            vertical-stretch: 0;
+            net-worth: root.net-worth;
+            points: root.net-points;
+            plot-height: root.plot-height;
+            range <=> root.net-range;
+            range-changed => { root.net-range-changed(); }
         }
         GlassTile {
             vertical-stretch: 1;

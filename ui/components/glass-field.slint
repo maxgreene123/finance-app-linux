@@ -8,6 +8,7 @@ export component GlassField {
     callback edited(string);
     callback accepted(string);
     forward-focus: input;
+    public function select-all() { input.select-all(); }
 
     min-height: 34px;
     max-height: 34px;

@@ -2,6 +2,7 @@
 //! Layout: `FINBAK1\0` | salt (16) | nonce (24) | ciphertext. Argon2id key,
 //! XChaCha20-Poly1305 seal: a wrong passphrase or damaged file fails cleanly.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -12,6 +13,7 @@ use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
 use chrono::Utc;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
+use tempfile::NamedTempFile;
 
 use crate::{db, secrets};
 
@@ -85,9 +87,20 @@ fn random<const N: usize>() -> Result<[u8; N]> {
     Ok(buf)
 }
 
-fn temp_path(dir: &Path, label: &str) -> PathBuf {
-    let n: u64 = u64::from_le_bytes(random::<8>().unwrap_or_default());
-    dir.join(format!(".{label}-{n:016x}.db"))
+/// An empty file that only this user can read, deleted when dropped.
+fn private_file(dir: &Path) -> Result<NamedTempFile> {
+    tempfile::Builder::new()
+        .prefix(".backup-")
+        .suffix(".db")
+        .tempfile_in(dir)
+        .with_context(|| format!("writing to {}", dir.display()))
+}
+
+/// The whole database in a private file. SQLite would make it readable by others.
+fn snapshot(conn: &Connection, dir: &Path) -> Result<NamedTempFile> {
+    let file = private_file(dir)?;
+    conn.execute("VACUUM INTO ?1", [file.path().to_string_lossy().as_ref()])?;
+    Ok(file)
 }
 
 pub fn encrypt(plaintext: &[u8], passphrase: &str) -> Result<Vec<u8>> {
@@ -127,11 +140,10 @@ pub fn export(
 ) -> Result<Summary> {
     check_passphrase(passphrase)?;
     std::fs::create_dir_all(scratch_dir)?;
-    let snapshot = temp_path(scratch_dir, "export");
-    conn.execute("VACUUM INTO ?1", [snapshot.to_string_lossy().as_ref()])
-        .context("snapshotting the database")?;
-    let bytes = std::fs::read(&snapshot);
-    let _ = std::fs::remove_file(&snapshot);
+    let bytes = {
+        let copy = snapshot(conn, scratch_dir).context("snapshotting the database")?;
+        std::fs::read(copy.path())?
+    };
     let access = if include_connection {
         secrets::get(secrets::SIMPLEFIN_ACCESS_URL)?
     } else {
@@ -142,12 +154,32 @@ pub fn export(
         version: 1,
         created: Utc::now().to_rfc3339(),
         simplefin_access_url: access,
-        database: base64::engine::general_purpose::STANDARD.encode(bytes?),
+        database: base64::engine::general_purpose::STANDARD.encode(bytes),
     };
     let sealed = encrypt(&serde_json::to_vec(&payload)?, passphrase)?;
-    std::fs::write(out, sealed).with_context(|| format!("writing {}", out.display()))?;
-    restrict_permissions(out);
+    write_whole(out, &sealed).with_context(|| format!("writing {}", out.display()))?;
     Ok(summary)
+}
+
+/// Through a temporary file, so a full disk does not cost an older backup under
+/// the same name.
+fn write_whole(out: &Path, data: &[u8]) -> Result<()> {
+    // Replaces the file a link points to, not the link.
+    let target = out.canonicalize().unwrap_or(out.to_path_buf());
+    let dir = target.parent().filter(|p| !p.as_os_str().is_empty());
+    // `fs::write` below makes the file when the link points to one that is not there.
+    if !target.is_symlink()
+        && let Ok(mut file) = private_file(dir.unwrap_or(Path::new(".")))
+    {
+        file.write_all(data)?;
+        if file.persist(&target).is_ok() {
+            return Ok(());
+        }
+    }
+    // The folder may allow this one file only.
+    std::fs::write(out, data)?;
+    restrict_permissions(out);
+    Ok(())
 }
 
 /// Replaces all data with the backup. Current data is saved first to
@@ -169,44 +201,41 @@ pub fn import(
         .context("backup database is damaged")?;
 
     std::fs::create_dir_all(data_dir)?;
-    let incoming = temp_path(data_dir, "import");
-    std::fs::write(&incoming, &database)?;
-    let result = (|| -> Result<(Summary, PathBuf)> {
-        // Validate before touching anything.
-        {
-            let probe = Connection::open(&incoming).context("backup database is damaged")?;
-            let version: i64 = probe.pragma_query_value(None, "user_version", |r| r.get(0))?;
-            if version as usize > db::MIGRATIONS.len() {
-                bail!("this backup was made by a newer version of Finance; update this copy first");
-            }
-            counts(&probe, false).context("backup database is missing tables")?;
+    let mut incoming = private_file(data_dir)?;
+    incoming.write_all(&database)?;
+    // Validate, and update to this version, before touching anything.
+    let mut summary = {
+        let probe = Connection::open(incoming.path()).context("backup database is damaged")?;
+        let version: i64 = probe.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if version as usize > db::MIGRATIONS.len() {
+            bail!("this backup was made by a newer version of Finance; update this copy first");
         }
-        let backups = data_dir.join("backups");
-        std::fs::create_dir_all(&backups)?;
-        let safety = backups.join(format!(
-            "before-import-{}.db",
-            Utc::now().format("%Y%m%d-%H%M%S")
-        ));
-        conn.execute("VACUUM INTO ?1", [safety.to_string_lossy().as_ref()])
-            .context("saving a copy of the current data")?;
-        restrict_permissions(&safety);
+        counts(&probe, false).context("backup database is missing tables")?;
+        db::migrate(&probe).context("backup database is damaged")?;
+        counts(&probe, false)?
+    };
+    let backups = data_dir.join("backups");
+    std::fs::create_dir_all(&backups)?;
+    let safety = backups.join(format!(
+        "before-import-{}.db",
+        Utc::now().format("%Y%m%d-%H%M%S")
+    ));
+    snapshot(conn, &backups)
+        .and_then(|copy| Ok(copy.persist_noclobber(&safety)?))
+        .context("saving a copy of the current data")?;
 
-        conn.restore(
-            rusqlite::MAIN_DB,
-            &incoming,
-            None::<fn(rusqlite::backup::Progress)>,
-        )
-        .context("restoring the backup")?;
-        db::migrate(conn)?;
-        // The data is already replaced, so a keyring failure must not report a failed import.
-        let connected = payload
-            .simplefin_access_url
-            .as_deref()
-            .is_some_and(|access| secrets::set(secrets::SIMPLEFIN_ACCESS_URL, access).is_ok());
-        Ok((counts(conn, connected)?, safety))
-    })();
-    let _ = std::fs::remove_file(&incoming);
-    result
+    conn.restore(
+        rusqlite::MAIN_DB,
+        incoming.path(),
+        None::<fn(rusqlite::backup::Progress)>,
+    )
+    .context("restoring the backup")?;
+    // The data is already replaced, so a keyring failure must not report a failed import.
+    summary.includes_connection = payload
+        .simplefin_access_url
+        .as_deref()
+        .is_some_and(|access| secrets::set(secrets::SIMPLEFIN_ACCESS_URL, access).is_ok());
+    Ok((summary, safety))
 }
 
 #[cfg(unix)]
@@ -283,5 +312,75 @@ mod tests {
         let old = Connection::open(&safety).unwrap();
         assert!(db::account(&old, "other").unwrap().is_some());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copies_of_the_database_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let conn = db::open(&db::db_path(dir.path())).unwrap();
+        let copy = snapshot(&conn, dir.path()).unwrap();
+        let mode = copy.as_file().metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert!(counts(&Connection::open(copy.path()).unwrap(), false).is_ok());
+        let path = copy.path().to_path_buf();
+        drop(copy);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn export_replaces_an_older_backup_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = db::open(&db::db_path(dir.path())).unwrap();
+        let file = dir.path().join("move.finbak");
+        export(&conn, dir.path(), &file, "long enough pass", false).unwrap();
+        // Another name for the first backup, which writing into the file would change.
+        let first = dir.path().join("first");
+        std::fs::hard_link(&file, &first).unwrap();
+        let before = std::fs::read(&first).unwrap();
+        export(&conn, dir.path(), &file, "long enough pass", false).unwrap();
+        assert!(std::fs::read(&first).unwrap() == before);
+        assert!(std::fs::read(&file).unwrap() != before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_follows_a_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = db::open(&db::db_path(dir.path())).unwrap();
+        let disk = dir.path().join("usb");
+        std::fs::create_dir(&disk).unwrap();
+        let (real, link) = (disk.join("finance.finbak"), dir.path().join("link.finbak"));
+        std::fs::write(&real, b"older backup").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let export = || export(&conn, dir.path(), &link, "long enough pass", false);
+        export().unwrap();
+        assert!(link.symlink_metadata().unwrap().is_symlink());
+        assert_ne!(std::fs::read(&real).unwrap(), b"older backup");
+        // To a file that is not there yet.
+        std::fs::remove_file(&real).unwrap();
+        export().unwrap();
+        assert!(link.symlink_metadata().unwrap().is_symlink());
+        assert!(real.exists());
+        // To a disk that is not there.
+        std::fs::remove_dir_all(&disk).unwrap();
+        assert!(export().is_err());
+        assert!(link.symlink_metadata().unwrap().is_symlink());
+    }
+
+    #[test]
+    fn backup_that_cannot_be_updated_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = db::open(&db::db_path(dir.path())).unwrap();
+        db::upsert_account(&conn, &db::sample_account("mine", "credit", -5)).unwrap();
+        // Says it is from an older version, but already has the tables of this one.
+        let odd = db::open_in_memory().unwrap();
+        odd.pragma_update(None, "user_version", 0).unwrap();
+        let file = dir.path().join("odd.finbak");
+        export(&odd, dir.path(), &file, "long enough pass", false).unwrap();
+        assert!(import(&mut conn, dir.path(), &file, "long enough pass").is_err());
+        assert!(db::account(&conn, "mine").unwrap().is_some());
     }
 }

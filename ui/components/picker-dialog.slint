@@ -2,17 +2,14 @@ import { Theme } from "../theme.slint";
 import { TileTitle } from "label.slint";
 import { GlassButton } from "glass-button.slint";
 
-// A centered frame (PanelHost.qml) over a scrim; Escape or a click outside closes it.
+// A centered frame (PanelHost.qml) over a scrim. A click outside closes it; so does Escape,
+// which the window handles.
 export component PickerDialog inherits FocusScope {
     in property <string> title;
     // Off while closing would cancel something the user is waiting on.
     in property <bool> scrim-closes: true;
     callback close();
     key-pressed(event) => {
-        if (event.text == Key.Escape) {
-            root.close();
-            return accept;
-        }
         // Tab would walk into the panel behind the scrim.
         if (event.text == Key.Tab || event.text == Key.Backtab) {
             return accept;

@@ -1,6 +1,8 @@
 //! SQLite storage. Every thread opens its own connection; WAL mode lets the
 //! sync thread write while the UI thread reads.
 
+use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -39,15 +41,22 @@ pub const DEFAULT_CATEGORIES: &[(&str, CategoryKind)] = &[
 
 /// `FINANCE_DATA_DIR`, else `$XDG_CONFIG_HOME/finance-app` (`~/.config/finance-app`).
 pub fn data_dir() -> Result<PathBuf> {
-    if let Ok(dir) = std::env::var("FINANCE_DATA_DIR") {
-        return Ok(PathBuf::from(dir));
+    if let Some(dir) = custom_data_dir() {
+        return Ok(dir);
     }
-    let config = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
+    let config = folder(std::env::var_os("XDG_CONFIG_HOME"))
         .or_else(|| directories::BaseDirs::new().map(|b| b.home_dir().join(".config")))
         .context("could not find your home folder")?;
     Ok(config.join("finance-app"))
+}
+
+fn custom_data_dir() -> Option<PathBuf> {
+    folder(std::env::var_os("FINANCE_DATA_DIR"))
+}
+
+/// The folder a variable names. Empty counts as unset.
+fn folder(value: Option<OsString>) -> Option<PathBuf> {
+    value.filter(|v| !v.is_empty()).map(PathBuf::from)
 }
 
 /// Data folder before 0.1.
@@ -58,7 +67,7 @@ fn legacy_data_dir() -> Option<PathBuf> {
 /// Copies a pre-0.1 database into an empty `dir` (snapshot, WAL included).
 /// Leaves the original. Returns the old folder if copied.
 pub fn adopt_legacy_data(dir: &Path) -> Result<Option<PathBuf>> {
-    if std::env::var_os("FINANCE_DATA_DIR").is_some() || db_path(dir).exists() {
+    if custom_data_dir().is_some() || db_path(dir).exists() {
         return Ok(None);
     }
     let Some(old_dir) = legacy_data_dir().filter(|d| d != dir) else {
@@ -111,7 +120,7 @@ fn configure(conn: &Connection) -> Result<()> {
 pub fn wipe_files(dir: &Path, include_legacy: bool) -> Result<Vec<PathBuf>> {
     let mut dirs = vec![dir.to_path_buf()];
     if include_legacy
-        && std::env::var_os("FINANCE_DATA_DIR").is_none()
+        && custom_data_dir().is_none()
         && let Some(old) = legacy_data_dir().filter(|d| d != dir)
     {
         dirs.push(old);
@@ -165,6 +174,27 @@ pub fn migrate(conn: &Connection) -> Result<()> {
             )?;
         }
     }
+    release_cleared_choices(conn)
+}
+
+/// "Uncategorized" picked by hand used to block the rules on this computer only: the other
+/// devices never saw that choice and categorized the row. Such rows go back to automatic,
+/// so every device shows the same. Looks before writing, since every open runs this and a
+/// write would wait for a running sync.
+fn release_cleared_choices(conn: &Connection) -> Result<()> {
+    const CLEARED: &str = "category_id IS NULL AND category_source = 'user'";
+    let found: bool = conn.query_row(
+        &format!("SELECT EXISTS (SELECT 1 FROM transactions WHERE {CLEARED})"),
+        [],
+        |r| r.get(0),
+    )?;
+    if found {
+        conn.execute(
+            &format!("UPDATE transactions SET category_source = 'none' WHERE {CLEARED}"),
+            [],
+        )?;
+        crate::categorize::apply_all(conn)?;
+    }
     Ok(())
 }
 
@@ -211,15 +241,76 @@ pub fn add_category(conn: &Connection, name: &str, kind: CategoryKind) -> Result
     Ok(conn.last_insert_rowid())
 }
 
-/// Refuses built-in categories: the built-in rules find them by name.
+/// `add_category` for a name someone typed. Sync adds names as the other devices wrote
+/// them, which can differ only in case.
+pub fn create_category(conn: &Connection, name: &str, kind: CategoryKind) -> Result<i64> {
+    check_category_name(conn, name, None)?;
+    add_category(conn, name, kind)
+}
+
+/// Fails if a category other than `except` has this name, ignoring case.
+fn check_category_name(conn: &Connection, name: &str, except: Option<i64>) -> Result<()> {
+    let wanted = name.trim().to_lowercase();
+    if wanted.is_empty() {
+        bail!("Enter a category name first.");
+    }
+    if let Some(taken) = categories(conn)?
+        .iter()
+        .find(|c| Some(c.id) != except && c.name.to_lowercase() == wanted)
+    {
+        bail!("There is already a category named \"{}\".", taken.name);
+    }
+    Ok(())
+}
+
+/// JSON in `meta`: name → kind of custom categories that were deleted or renamed.
+const META_DELETED_KINDS: &str = "deleted_kinds";
+
+fn deleted_kinds(conn: &Connection) -> Result<BTreeMap<String, String>> {
+    Ok(meta_get(conn, META_DELETED_KINDS)?
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default())
+}
+
+/// Call before deleting or renaming a category. Another device can still pick it, and only its name
+/// comes with that choice; as another kind, the totals here would differ from there.
+pub fn remember_kind(conn: &Connection, name: &str) -> Result<()> {
+    if let Some(category) = categories(conn)?.into_iter().find(|c| c.name == name) {
+        let mut kinds = deleted_kinds(conn)?;
+        kinds.insert(category.name, category.kind.as_str().to_string());
+        meta_set(conn, META_DELETED_KINDS, &serde_json::to_string(&kinds)?)?;
+    }
+    Ok(())
+}
+
+/// The kind for a category another device uses that isn't here: a renamed built-in or a
+/// deleted one keeps its own.
+pub fn missing_kind(conn: &Connection, name: &str) -> Result<CategoryKind> {
+    if let Some((_, kind)) = DEFAULT_CATEGORIES.iter().find(|(n, _)| *n == name) {
+        return Ok(*kind);
+    }
+    let kinds = deleted_kinds(conn)?;
+    Ok(kinds
+        .get(name)
+        .map_or(CategoryKind::Expense, |kind| CategoryKind::parse(kind)))
+}
+
+/// The built-in rules find these by name, so they can't be renamed or deleted.
+pub fn is_built_in_category(name: &str) -> bool {
+    DEFAULT_CATEGORIES.iter().any(|(n, _)| *n == name)
+}
+
+/// Refuses built-in categories.
 pub fn rename_category(conn: &Connection, id: i64, name: &str) -> Result<()> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     let old: String = tx.query_row("SELECT name FROM categories WHERE id = ?1", [id], |r| {
         r.get(0)
     })?;
-    if DEFAULT_CATEGORIES.iter().any(|(n, _)| *n == old) {
+    if is_built_in_category(&old) {
         bail!("\"{old}\" is a built-in category and can't be renamed. Add a new category instead.");
     }
+    check_category_name(&tx, name, Some(id))?;
+    remember_kind(&tx, &old)?;
     let name = name.trim();
     tx.execute(
         "UPDATE categories SET name = ?1 WHERE id = ?2",
@@ -303,7 +394,7 @@ const ACCOUNT_COLS: &str = "id, item_id, institution, name, mask, type, balance_
 
 pub fn accounts(conn: &Connection) -> Result<Vec<Account>> {
     let mut stmt = conn.prepare(&format!(
-        "SELECT {ACCOUNT_COLS} FROM accounts ORDER BY institution, type, name"
+        "SELECT {ACCOUNT_COLS} FROM accounts ORDER BY institution, item_id, type, name"
     ))?;
     let rows = stmt.query_map([], account_from_row)?;
     Ok(rows.collect::<Result<_, _>>()?)
@@ -339,6 +430,21 @@ pub fn snapshot_balance(
     )?
     .execute(params![account_id, date.to_string(), balance])?;
     Ok(())
+}
+
+/// Every recorded balance, oldest first.
+pub fn balance_history(conn: &Connection) -> Result<Vec<BalancePoint>> {
+    let mut stmt =
+        conn.prepare("SELECT account_id, date, balance_cents FROM balance_history ORDER BY date")?;
+    let rows = stmt.query_map([], |r| {
+        let date: String = r.get(1)?;
+        Ok(BalancePoint {
+            account_id: r.get(0)?,
+            date: NaiveDate::parse_from_str(&date, "%Y-%m-%d").unwrap_or_default(),
+            cents: r.get(2)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
 }
 
 /// Net worth of visible accounts.
@@ -446,16 +552,66 @@ pub fn set_txn_category(
     source: CategorySource,
 ) -> Result<()> {
     conn.prepare_cached(
-        "UPDATE transactions SET category_id = ?2, category_source = ?3 WHERE id = ?1",
+        "UPDATE transactions SET category_id = ?2, category_source = ?3, pending_txn_id = NULL
+         WHERE id = ?1",
     )?
     .execute(params![id, category_id, source.as_str()])?;
     Ok(())
+}
+
+/// Gives `new_id` the category picked by hand for `old`, the hold it replaces.
+/// `pending_txn_id` remembers that hold until another category is set, so syncing
+/// between devices can tell that the choice wasn't made now.
+pub fn move_txn_category(conn: &Connection, old: &Txn, new_id: &str) -> Result<()> {
+    set_txn_category(conn, new_id, old.category_id, old.category_source)?;
+    conn.prepare_cached("UPDATE transactions SET pending_txn_id = ?2 WHERE id = ?1")?
+        .execute(params![new_id, old.id])?;
+    Ok(())
+}
+
+/// The transaction whose category moved to `id`, unless another was set since.
+pub fn moved_from(conn: &Connection, id: &str) -> Result<Option<String>> {
+    Ok(conn
+        .prepare_cached("SELECT pending_txn_id FROM transactions WHERE id = ?1")?
+        .query_row([id], |r| r.get(0))
+        .optional()?
+        .flatten())
+}
+
+/// Whether transaction `a` was stored before `b`.
+pub fn added_before(conn: &Connection, a: &str, b: &str) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM transactions a, transactions b
+                            WHERE a.id = ?1 AND b.id = ?2 AND a.rowid < b.rowid)",
+        )?
+        .query_row([a, b], |r| r.get(0))?)
 }
 
 pub fn set_txn_transfer(conn: &Connection, id: &str, is_transfer: bool) -> Result<()> {
     conn.prepare_cached("UPDATE transactions SET is_transfer = ?2 WHERE id = ?1")?
         .execute(params![id, is_transfer])?;
     Ok(())
+}
+
+/// Trimmed; an empty note clears it. False if the transaction is gone.
+pub fn set_txn_note(conn: &Connection, id: &str, note: &str) -> Result<bool> {
+    let note = Some(note.trim()).filter(|n| !n.is_empty());
+    let rows = conn.execute(
+        "UPDATE transactions SET notes = ?2 WHERE id = ?1",
+        params![id, note],
+    )?;
+    Ok(rows > 0)
+}
+
+/// Whether a visible account has a transaction dated after `date`.
+pub fn has_txns_after(conn: &Connection, date: NaiveDate) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM transactions t JOIN accounts a ON a.id = t.account_id
+                        WHERE a.hidden = 0 AND t.date > ?1)",
+        [date.to_string()],
+        |r| r.get(0),
+    )?)
 }
 
 #[derive(Debug, Default, Clone)]
@@ -465,6 +621,7 @@ pub struct TxnFilter {
     pub account_id: Option<String>,
     /// `Some(None)` filters to uncategorized.
     pub category_id: Option<Option<i64>>,
+    /// Text in the name, category, or note, or an amount.
     pub search: Option<String>,
     pub limit: Option<usize>,
 }
@@ -505,23 +662,7 @@ pub fn list_txns(conn: &Connection, f: &TxnFilter) -> Result<Vec<TxnListRow>> {
         Some(None) => sql += " AND t.category_id IS NULL",
         None => {}
     }
-    if let Some(q) = f.search.as_ref().filter(|q| !q.trim().is_empty()) {
-        // `_` and `%` in a search are text, not wildcards.
-        let literal = q
-            .trim()
-            .replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_");
-        args.push(Box::new(format!("%{literal}%")));
-        let n = args.len();
-        sql += &format!(
-            " AND (t.name LIKE ?{n} ESCAPE '\\' OR t.merchant_name LIKE ?{n} ESCAPE '\\' OR c.name LIKE ?{n} ESCAPE '\\' OR t.notes LIKE ?{n} ESCAPE '\\')"
-        );
-    }
     sql += " ORDER BY t.date DESC, t.pending DESC, t.id";
-    if let Some(limit) = f.limit {
-        sql += &format!(" LIMIT {limit}");
-    }
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(rusqlite::params_from_iter(args.iter()), |r| {
         let txn = txn_from_row(r)?;
@@ -538,7 +679,51 @@ pub fn list_txns(conn: &Connection, f: &TxnFilter) -> Result<Vec<TxnListRow>> {
             category_name: r.get(TXN_COL_COUNT + 3)?,
         })
     })?;
-    Ok(rows.collect::<Result<_, _>>()?)
+    let search = f.search.as_deref().map_or("", str::trim).to_lowercase();
+    rows.filter(|r| {
+        search.is_empty() || r.as_ref().map_or(true, |row| matches_search(row, &search))
+    })
+    .take(f.limit.unwrap_or(usize::MAX))
+    .map(|r| Ok(r?))
+    .collect()
+}
+
+/// Searches what the list shows (name, category, note, amount) and the bank's own text.
+/// `search` is trimmed and lowercase.
+fn matches_search(r: &TxnListRow, search: &str) -> bool {
+    let t = &r.txn;
+    let has = |text: &str| text.to_lowercase().contains(search);
+    [
+        Some(&t.name),
+        t.merchant_name.as_ref(),
+        r.category_name.as_ref(),
+        t.notes.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|text| has(text))
+        || matches_amount(t.amount_cents, search)
+        // Last, as it is the slowest: the cleaned name, "TRADER JOES" for "TRADER JOE'S".
+        || has(&crate::categorize::display_name(t))
+}
+
+/// "42.17", "1,234.56", "1234.56", "$1,234.56", or a part of one. A "$" or "-" counts only
+/// where the amount has it, so "$42" doesn't find $142.00.
+fn matches_amount(cents: Cents, search: &str) -> bool {
+    if !search.contains(|c: char| c.is_ascii_digit())
+        || !search
+            .chars()
+            .all(|c| c.is_ascii_digit() || "$,.-".contains(c))
+    {
+        return false;
+    }
+    let mut amount = format_money(cents);
+    for optional in [',', '$'] {
+        if !search.contains(optional) {
+            amount = amount.replace(optional, "");
+        }
+    }
+    amount.contains(search)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -567,7 +752,7 @@ pub fn spending_by_category(
            AND ((c.kind = 'expense') OR (t.category_id IS NULL AND t.amount_cents < 0))
          GROUP BY t.category_id
          HAVING spent > 0
-         ORDER BY spent DESC",
+         ORDER BY spent DESC, 2",
     )?;
     let rows = stmt.query_map(params![from.to_string(), to.to_string()], |r| {
         Ok(CategoryTotal {
@@ -882,5 +1067,126 @@ mod tests {
             assert_eq!(rows.len(), 1, "{wildcard}");
             assert_eq!(rows[0].txn.id, "t3");
         }
+    }
+
+    #[test]
+    fn empty_folder_variable_counts_as_unset() {
+        assert_eq!(folder(Some("".into())), None);
+        assert_eq!(folder(None), None);
+        assert_eq!(folder(Some("/x".into())), Some("/x".into()));
+    }
+
+    fn found(conn: &Connection, search: &str) -> Vec<String> {
+        let f = TxnFilter {
+            search: Some(search.into()),
+            ..Default::default()
+        };
+        let rows = list_txns(conn, &f).unwrap();
+        rows.into_iter().map(|r| r.txn.id).collect()
+    }
+
+    #[test]
+    fn searches_amounts() {
+        let conn = open_in_memory().unwrap();
+        upsert_account(&conn, &sample_account("a1", "depository", 0)).unwrap();
+        for (id, name, amount) in [
+            ("a", "X", -4217),
+            ("b", "X", 123456),
+            ("c", "X", -14200),
+            ("d", "ROOM 42", -1),
+        ] {
+            upsert_txn(&conn, &sample_txn(id, "a1", "2026-11-01", name, amount)).unwrap();
+        }
+        assert_eq!(found(&conn, "42.17"), ["a"]);
+        assert_eq!(found(&conn, " $42.17 "), ["a"]);
+        assert_eq!(found(&conn, "-42.17"), ["a"]);
+        assert_eq!(found(&conn, "-$42"), ["a"]);
+        for whole in ["$1,234.56", "1,234.56", "1234.56", "$1234.56", "1,234"] {
+            assert_eq!(found(&conn, whole), ["b"], "{whole}");
+        }
+        // Part of an amount or of a name.
+        assert_eq!(found(&conn, "42"), ["a", "c", "d"]);
+        // "$" marks the start of the amount.
+        assert_eq!(found(&conn, "$42"), ["a"]);
+        // Punctuation alone is not an amount.
+        assert!(found(&conn, "-").is_empty() && found(&conn, "$").is_empty());
+        assert!(found(&conn, "1.234").is_empty());
+    }
+
+    #[test]
+    fn searches_what_the_list_shows() {
+        let conn = open_in_memory().unwrap();
+        upsert_account(&conn, &sample_account("a1", "depository", 0)).unwrap();
+        let mut t = sample_txn("t1", "a1", "2026-11-01", "SQ *TRADER JOE'S #552 CA", -100);
+        t.category_id = category_id(&conn, "Groceries").unwrap();
+        upsert_txn(&conn, &t).unwrap();
+        set_txn_note(&conn, "t1", "Dinner for ÉMILE").unwrap();
+        // Shown as "TRADER JOES"; the bank's own text works too.
+        for text in ["trader joes", "Joe's #552", "grocer", "émile"] {
+            assert_eq!(found(&conn, text), ["t1"], "{text}");
+        }
+        let f = TxnFilter {
+            search: Some("trader".into()),
+            limit: Some(0),
+            ..Default::default()
+        };
+        assert!(list_txns(&conn, &f).unwrap().is_empty());
+    }
+
+    #[test]
+    fn notes_are_trimmed_and_empty_is_null() {
+        let conn = open_in_memory().unwrap();
+        upsert_account(&conn, &sample_account("a1", "depository", 0)).unwrap();
+        let mut t = sample_txn("t1", "a1", "2026-11-01", "SHOP", -100);
+        upsert_txn(&conn, &t).unwrap();
+        let note = || txn(&conn, "t1").unwrap().unwrap().notes;
+        assert!(set_txn_note(&conn, "t1", "  split with Sam \n").unwrap());
+        assert_eq!(note().as_deref(), Some("split with Sam"));
+        // A sync that updates the row keeps it.
+        t.amount_cents = -200;
+        upsert_txn(&conn, &t).unwrap();
+        assert_eq!(note().as_deref(), Some("split with Sam"));
+        assert!(set_txn_note(&conn, "t1", "   ").unwrap());
+        assert_eq!(note(), None);
+        assert!(!set_txn_note(&conn, "gone", "text").unwrap());
+    }
+
+    #[test]
+    fn category_names_are_unique_ignoring_case() {
+        let conn = open_in_memory().unwrap();
+        let error = |r: Result<()>| r.unwrap_err().to_string();
+        let coffee = create_category(&conn, " Coffee ", CategoryKind::Expense).unwrap();
+        for name in ["Coffee", "coffee", " COFFEE "] {
+            let result = create_category(&conn, name, CategoryKind::Income).map(|_| ());
+            assert_eq!(
+                error(result),
+                "There is already a category named \"Coffee\"."
+            );
+        }
+        let tea = create_category(&conn, "Tea", CategoryKind::Expense).unwrap();
+        for (name, taken) in [("coffee", "Coffee"), ("dining", "Dining")] {
+            assert_eq!(
+                error(rename_category(&conn, tea, name)),
+                format!("There is already a category named \"{taken}\".")
+            );
+        }
+        assert!(rename_category(&conn, tea, "  ").is_err());
+        assert_eq!(category_id(&conn, "Tea").unwrap(), Some(tea));
+        // Only its own case changes.
+        rename_category(&conn, coffee, "COFFEE").unwrap();
+        assert_eq!(category_id(&conn, "COFFEE").unwrap(), Some(coffee));
+        assert_eq!(category_id(&conn, "Coffee").unwrap(), None);
+    }
+
+    #[test]
+    fn later_transactions_ignore_hidden_accounts() {
+        let conn = open_in_memory().unwrap();
+        upsert_account(&conn, &sample_account("a1", "depository", 0)).unwrap();
+        upsert_txn(&conn, &sample_txn("t1", "a1", "2026-12-01", "X", -1)).unwrap();
+        let after = |date: &str| has_txns_after(&conn, date.parse().unwrap()).unwrap();
+        assert!(after("2026-11-30"));
+        assert!(!after("2026-12-01"));
+        set_account_hidden(&conn, "a1", true).unwrap();
+        assert!(!after("2026-11-30"));
     }
 }

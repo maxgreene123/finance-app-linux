@@ -1,0 +1,37 @@
+import { GlassButton } from "glass-button.slint";
+
+// ‹ December 2026 › ; the name goes back to the current month.
+export component MonthNav {
+    in property <string> label;
+    in property <bool> enabled: true;
+    in property <bool> can-next;
+    callback prev();
+    callback next();
+    callback today();
+
+    horizontal-stretch: 0;
+    HorizontalLayout {
+        GlassButton {
+            small: true;
+            flat: true;
+            text: "‹";
+            enabled: root.enabled;
+            clicked => { root.prev(); }
+        }
+        GlassButton {
+            small: true;
+            flat: true;
+            width: 130px;
+            text: root.label;
+            enabled: root.enabled;
+            clicked => { root.today(); }
+        }
+        GlassButton {
+            small: true;
+            flat: true;
+            text: "›";
+            enabled: root.enabled && root.can-next;
+            clicked => { root.next(); }
+        }
+    }
+}

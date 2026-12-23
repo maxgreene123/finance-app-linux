@@ -8,6 +8,8 @@ export component GlassCombo {
     in property <bool> compact;
     in property <bool> enabled: true;
     in property <color> color: Theme.text;
+    // The menu can be wider than the pill, for long names.
+    in property <length> menu-width: 200px;
     callback selected(int);
 
     property <length> row-height: 32px;
@@ -68,7 +70,7 @@ export component GlassCombo {
     popup := PopupWindow {
         x: 0px;
         y: root.height + 4px;
-        width: max(root.width, 200px);
+        width: max(root.width, root.menu-width);
         height: min(280px, root.model.length * root.row-height + 10px);
 
         Rectangle {

@@ -16,8 +16,10 @@ use rusqlite::Connection;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
 use crate::cloud_sync::{self, SyncFile, SyncMode};
+use crate::edits::{self, RuleOffer};
 use crate::model::*;
 use crate::nextcloud::{self, Nextcloud, NextcloudAccount};
+use crate::reports::{self, ChartRange};
 use crate::simplefin::{self, Bridge};
 use crate::system_theme::{self, Rgb, SystemTheme};
 use crate::{backup, categorize, db, import, secrets, sync};
@@ -29,10 +31,23 @@ const META_INTERVAL: &str = "sync_interval_hours";
 const AUTO_RETRY: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 /// Wait after the last keystroke before a search runs.
 const SEARCH_DELAY: std::time::Duration = std::time::Duration::from_millis(150);
+/// What rows without a category show.
+const UNCATEGORIZED: &str = "Uncategorized";
+/// Shown when a sync replaced a transaction that is open in a dialog.
+const TXN_GONE: &str = "The bank no longer reports this transaction.";
+
+/// The transaction in the details dialog.
+struct Details {
+    id: String,
+    /// The note as last shown or saved, to tell whether it was edited.
+    note: String,
+}
 
 struct State {
     conn: Connection,
     data_dir: PathBuf,
+    /// The day the panels were last filled for.
+    today: NaiveDate,
     month: NaiveDate,
     txn_month: NaiveDate,
     categories: Vec<Category>,
@@ -42,8 +57,9 @@ struct State {
     /// Account filter index → id; 0 is all.
     filter_accounts: Vec<Option<String>>,
     txn_model: Rc<VecModel<TxnRow>>,
-    /// Rule offered after a manual pick: (pattern, category id).
-    learn: Option<(String, i64)>,
+    /// Rule offered after a manual pick, and the transaction picked.
+    learn: Option<(String, RuleOffer)>,
+    details: Option<Details>,
     pending_import: Option<PathBuf>,
     /// Transaction the category picker is open for.
     picker_txn: Option<String>,
@@ -60,6 +76,8 @@ struct State {
     ticks: u32,
     /// When the last automatic bank sync started.
     auto_attempt: Option<Instant>,
+    /// SQLite's count of changes by other connections, such as `finance-app sync`.
+    data_version: i64,
 }
 
 /// Minutes between category syncs while the app is open.
@@ -77,6 +95,17 @@ struct App {
     search_timer: Rc<slint::Timer>,
     /// A file dialog is open.
     choosing: Rc<Cell<bool>>,
+    /// A backup is being written; its thread clears this.
+    exporting: Arc<AtomicBool>,
+}
+
+/// Clears the flag when dropped, so a panic can't leave it set.
+struct Running(Arc<AtomicBool>);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 /// `bind!(ui, app, on_x(args) => body, ...)`: one `app` clone per callback.
@@ -89,15 +118,18 @@ macro_rules! bind {
 
 pub fn run(conn: Connection, db_path: PathBuf, data_dir: PathBuf) -> Result<()> {
     let ui = AppWindow::new()?;
-    let this_month = first_of_month(Local::now().date_naive());
+    let today = Local::now().date_naive();
+    let this_month = first_of_month(today);
     let txn_model = Rc::new(VecModel::<TxnRow>::default());
     ui.set_txns(ModelRc::from(txn_model.clone()));
+    let (cloud, cloud_problem) = cloud_sync::Config::open(&data_dir);
     let app = App {
         ui: ui.as_weak(),
         st: Rc::new(RefCell::new(State {
             conn,
-            cloud: cloud_sync::Config::load(&data_dir),
+            cloud,
             data_dir,
+            today,
             month: this_month,
             txn_month: this_month,
             categories: Vec::new(),
@@ -107,6 +139,7 @@ pub fn run(conn: Connection, db_path: PathBuf, data_dir: PathBuf) -> Result<()> 
             filter_accounts: vec![None],
             txn_model,
             learn: None,
+            details: None,
             pending_import: None,
             picker_txn: None,
             peers: BTreeMap::new(),
@@ -116,12 +149,14 @@ pub fn run(conn: Connection, db_path: PathBuf, data_dir: PathBuf) -> Result<()> 
             login_cancel: None,
             ticks: 0,
             auto_attempt: None,
+            data_version: 0,
         })),
         busy: Arc::new(AtomicBool::new(false)),
         db_path: Rc::new(db_path),
         cloud_timer: Rc::new(slint::Timer::default()),
         search_timer: Rc::new(slint::Timer::default()),
         choosing: Rc::new(Cell::new(false)),
+        exporting: Arc::new(AtomicBool::new(false)),
     };
     // Start panel (dash, accts, txns, rules, set), for screenshots.
     if let Ok(p) = std::env::var("FINANCE_START_PANEL") {
@@ -135,13 +170,26 @@ pub fn run(conn: Connection, db_path: PathBuf, data_dir: PathBuf) -> Result<()> 
             ui.set_panel(s("welcome"));
         }
     }
+    if let Some(e) = cloud_problem {
+        show_error(&ui, e);
+    }
 
     bind!(ui, app,
         on_navigated(panel) => app.refresh_panel(&panel),
         on_month_prev() => app.shift_month(-1),
         on_month_next() => app.shift_month(1),
+        on_month_today() => app.shift_month(0),
         on_txn_month_prev() => app.shift_txn_month(-1),
         on_txn_month_next() => app.shift_txn_month(1),
+        on_txn_month_today() => app.shift_txn_month(0),
+        on_open_category(id) => app.open_category(id.into()),
+        on_open_account(id) => app.open_account(&id),
+        on_all_transactions() => app.open_txns(0, 0),
+        on_open_txn(id) => app.open_details(&id),
+        on_details_pick_category() => app.details_pick_category(),
+        on_details_save_note() => app.ui().set_details_note_saved(app.save_note()),
+        on_details_closed() => app.close_details(),
+        on_net_range_changed() => app.refresh_panel("accts"),
         on_txn_filters_changed() => app.refresh_txns_soon(),
         on_sync_now() => app.start_sync(),
         on_link_bank() => app.open_bridge("Add banks on SimpleFIN Bridge, then come back and click Sync now."),
@@ -155,6 +203,8 @@ pub fn run(conn: Connection, db_path: PathBuf, data_dir: PathBuf) -> Result<()> 
         on_picker_choose(index) => app.picker_choose(index),
         on_picker_accept() => app.picker_accept(),
         on_picker_create() => app.picker_create(),
+        on_picker_move(by) => app.picker_move(by),
+        on_picker_closed() => app.picker_closed(),
         on_connect_nextcloud() => app.open_nextcloud(),
         on_nextcloud_sign_in() => app.nextcloud_sign_in(),
         on_nextcloud_cancel() => app.nextcloud_cancel(),
@@ -170,7 +220,9 @@ pub fn run(conn: Connection, db_path: PathBuf, data_dir: PathBuf) -> Result<()> 
         on_reapply_rules() => app.reapply_rules(),
         on_add_category() => app.add_category(),
         on_rename_category() => app.rename_category(),
-        on_save_settings() => app.save_settings(),
+        on_category_picked() => app.st.borrow().show_picked_category(&app.ui()),
+        on_delete_category() => app.delete_category(),
+        on_interval_changed() => app.save_interval(),
         on_connect_simplefin() => app.connect_simplefin(),
         on_disconnect_simplefin() => app.disconnect_simplefin(),
         on_export_backup() => app.export_backup(),
@@ -199,10 +251,17 @@ pub fn run(conn: Connection, db_path: PathBuf, data_dir: PathBuf) -> Result<()> 
     ui.show()?;
     app.cloud_sync();
     slint::run_event_loop()?;
+    // The window can close over an open note.
+    app.save_note();
     // An edit just before closing has no sync yet.
-    app.record_edits()?;
-    ui.hide()?;
-    Ok(())
+    let recorded = app.record_edits();
+    let hidden = ui.hide();
+    // Leaving now would cut the backup file short.
+    while app.exporting.load(Ordering::SeqCst) {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    recorded?;
+    Ok(hidden?)
 }
 
 /// Applies the desktop theme now, then again within a second of a change, for
@@ -291,11 +350,14 @@ impl App {
         });
     }
 
+    /// For another month, filter, or search: starts at the top of the new list.
     fn refresh_txns(&self) {
         let ui = self.ui();
+        self.search_timer.stop();
         if let Err(e) = self.st.borrow().refresh_txns(&ui) {
             show_error(&ui, e);
         }
+        ui.invoke_txns_to_top();
     }
 
     /// Refreshes once typing pauses: a search reads every transaction.
@@ -307,10 +369,11 @@ impl App {
             });
     }
 
+    /// 0 goes back to the current month.
     fn shift_month(&self, n: i32) {
         let ui = self.ui();
         let mut st = self.st.borrow_mut();
-        st.month = add_months(st.month, n);
+        st.month = shifted(st.month, n);
         if let Err(e) = st.refresh_dashboard(&ui) {
             show_error(&ui, e);
         }
@@ -319,15 +382,66 @@ impl App {
     fn shift_txn_month(&self, n: i32) {
         {
             let mut st = self.st.borrow_mut();
-            st.txn_month = add_months(st.txn_month, n);
+            st.txn_month = shifted(st.txn_month, n);
         }
         self.refresh_txns();
+    }
+
+    /// Transactions of the dashboard's month, filtered by list positions: 0 is all.
+    fn open_txns(&self, account: usize, category: usize) {
+        let ui = self.ui();
+        {
+            let mut st = self.st.borrow_mut();
+            st.txn_month = st.month;
+        }
+        ui.set_search(s(""));
+        ui.set_account_filter(account as i32);
+        ui.set_category_filter(category as i32);
+        ui.invoke_go(s("txns"));
+        self.refresh_txns();
+    }
+
+    /// `id` 0 is uncategorized.
+    fn open_category(&self, id: i64) {
+        let category = self.st.borrow().category_index(id);
+        match category {
+            _ if id == 0 => self.open_txns(0, 1),
+            Some(i) => self.open_txns(0, i + 2),
+            None => {}
+        }
+    }
+
+    fn open_account(&self, id: &str) {
+        let account = {
+            let st = self.st.borrow();
+            st.filter_accounts
+                .iter()
+                .position(|a| a.as_deref() == Some(id))
+        };
+        if let Some(i) = account {
+            self.open_txns(i, 0);
+        }
     }
 
     fn tick(&self) {
         let ui = self.ui();
         let cloud_due = {
             let mut st = self.st.borrow_mut();
+            let today = Local::now().date_naive();
+            if today != st.today {
+                // A panel on the current month moves along with it.
+                let (old, new) = (first_of_month(st.today), first_of_month(today));
+                if st.month == old {
+                    st.month = new;
+                }
+                if st.txn_month == old {
+                    st.txn_month = new;
+                }
+                st.today = today;
+                st.refresh_all(&ui);
+            } else if st.read_data_version() != st.data_version {
+                st.refresh_all(&ui);
+            }
             let _ = st.refresh_bar(&ui);
             st.show_cloud(&ui);
             st.ticks += 1;
@@ -368,7 +482,7 @@ impl App {
     {
         let ui = self.ui();
         if self.busy.swap(true, Ordering::SeqCst) {
-            show_info(&ui, "Already syncing…");
+            show_progress(&ui, "Already syncing…");
             return;
         }
         ui.set_busy(true);
@@ -376,7 +490,7 @@ impl App {
         if let Ok(st) = self.st.try_borrow() {
             let _ = st.refresh_bar(&ui);
         }
-        show_info(&ui, label);
+        show_progress(&ui, label);
         let db_path = self.db_path.to_path_buf();
         let app = self.clone();
         let _ = slint::spawn_local(async move {
@@ -455,22 +569,28 @@ impl App {
     fn learn_accept(&self) {
         let ui = self.ui();
         let mut st = self.st.borrow_mut();
-        if let Some((pattern, category_id)) = st.learn.take() {
+        if let Some((_, offer)) = st.learn.take() {
             report(
                 &ui,
-                categorize::add_contains_rule(&st.conn, &pattern, category_id).map(|n| {
-                    format!("Rule added for \"{pattern}\" · {n} other transactions updated.")
-                }),
+                categorize::add_contains_rule(&st.conn, &offer.pattern, offer.category_id).map(
+                    |_| {
+                        format!(
+                            "Rule added for \"{}\" · {} moved.",
+                            offer.pattern,
+                            count(offer.others, "other transaction")
+                        )
+                    },
+                ),
             );
         }
-        ui.set_learn_visible(false);
         st.refresh_all(&ui);
         self.schedule_cloud_sync();
     }
 
     fn learn_dismiss(&self) {
-        self.st.borrow_mut().learn = None;
-        self.ui().set_learn_visible(false);
+        let mut st = self.st.borrow_mut();
+        st.learn = None;
+        st.show_offer(&self.ui());
     }
 
     fn add_rule(&self) {
@@ -486,7 +606,10 @@ impl App {
         }
         match categorize::add_contains_rule(&st.conn, &pattern, cat.id) {
             Ok(n) => {
-                show_info(&ui, format!("Rule added · {n} transactions updated."));
+                show_info(
+                    &ui,
+                    format!("Rule added · {} updated.", count(n, "transaction")),
+                );
                 ui.set_rule_pattern(s(""));
             }
             Err(e) => show_error(&ui, e),
@@ -501,7 +624,7 @@ impl App {
         let result = db::delete_rule(&st.conn, id).and_then(|_| categorize::apply_all(&st.conn));
         report(
             &ui,
-            result.map(|n| format!("Rule deleted · {n} transactions updated.")),
+            result.map(|n| format!("Rule deleted · {} updated.", count(n, "transaction"))),
         );
         st.refresh_all(&ui);
         self.schedule_cloud_sync();
@@ -530,7 +653,7 @@ impl App {
             CategoryKind::Income,
             CategoryKind::Transfer,
         ][ui.get_category_kind().clamp(0, 2) as usize];
-        match db::add_category(&st.conn, &name, kind) {
+        match db::create_category(&st.conn, &name, kind) {
             Ok(_) => {
                 show_info(&ui, format!("Category \"{name}\" added."));
                 ui.set_category_name(s(""));
@@ -563,13 +686,46 @@ impl App {
         self.schedule_cloud_sync();
     }
 
-    fn save_settings(&self) {
+    /// The first click shows what goes with the category, the second deletes it.
+    fn delete_category(&self) {
+        let ui = self.ui();
+        let mut st = self.st.borrow_mut();
+        let Some(cat) = st.categories.get(ui.get_category_pick() as usize).cloned() else {
+            return;
+        };
+        if !ui.get_confirm_delete_category() {
+            match edits::category_usage(&st.conn, cat.id) {
+                Ok((txns, rules)) => {
+                    ui.set_delete_category_text(s(delete_warning(&cat.name, txns, rules)));
+                    ui.set_confirm_delete_category(true);
+                }
+                Err(e) => show_error(&ui, e),
+            }
+            return;
+        }
+        report(
+            &ui,
+            edits::delete_category(&st.conn, cat.id)
+                .map(|()| format!("Category \"{}\" deleted.", cat.name)),
+        );
+        st.refresh_all(&ui);
+        self.schedule_cloud_sync();
+    }
+
+    fn save_interval(&self) {
         let ui = self.ui();
         let hours = INTERVAL_HOURS
             .get(ui.get_interval_index() as usize)
             .unwrap_or(&INTERVAL_HOURS[DEFAULT_INTERVAL]);
-        let result = db::meta_set(&self.st.borrow().conn, META_INTERVAL, &hours.to_string());
-        report(&ui, result.map(|_| "Settings saved."));
+        let st = self.st.borrow();
+        match db::meta_set(&st.conn, META_INTERVAL, &hours.to_string()) {
+            Ok(()) => show_info(&ui, "Sync setting saved."),
+            Err(e) => {
+                // Back to the saved choice, which still applies.
+                st.show_interval(&ui);
+                show_error(&ui, e);
+            }
+        }
     }
 
     fn connect_simplefin(&self) {
@@ -641,16 +797,32 @@ impl App {
             .set_title("Export backup")
             .set_file_name(&name)
             .add_filter("Finance backup", &[backup::EXTENSION]);
-        self.choose(dialog, true, move |app, path| {
+        self.choose(dialog, true, move |app, path| app.write_backup(path, pass));
+    }
+
+    /// On a thread with its own connection: deriving the key takes a moment.
+    fn write_backup(&self, path: PathBuf, pass: String) {
+        let ui = self.ui();
+        if self.exporting.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        ui.set_exporting(true);
+        show_progress(&ui, "Exporting backup…");
+        let running = Running(self.exporting.clone());
+        let db_path = self.db_path.to_path_buf();
+        let data_dir = self.st.borrow().data_dir.clone();
+        let include_connection = ui.get_include_connection();
+        let app = self.clone();
+        let _ = slint::spawn_local(async move {
+            let out = path.clone();
+            let result = background(move || {
+                let _running = running;
+                let conn = db::open(&db_path)?;
+                backup::export(&conn, &data_dir, &out, &pass, include_connection)
+            })
+            .await;
             let ui = app.ui();
-            let st = app.st.borrow();
-            let result = backup::export(
-                &st.conn,
-                &st.data_dir,
-                &path,
-                &pass,
-                ui.get_include_connection(),
-            );
+            ui.set_exporting(false);
             report(
                 &ui,
                 result.map(|summary| {
@@ -662,6 +834,17 @@ impl App {
                 }),
             );
         });
+    }
+
+    /// Why the database can't be replaced or deleted now, if it is in use.
+    fn in_use(&self) -> Option<&'static str> {
+        if self.syncing() {
+            Some("Wait for the sync to finish, then try again.")
+        } else if self.exporting.load(Ordering::SeqCst) {
+            Some("Wait for the backup to finish, then try again.")
+        } else {
+            None
+        }
     }
 
     fn import_backup(&self) {
@@ -677,7 +860,7 @@ impl App {
             ui.set_import_pending(s(name));
             show_info(
                 &ui,
-                "Enter the backup's passphrase above, then click Confirm import.",
+                "Enter the backup's passphrase, then click Confirm import.",
             );
         });
     }
@@ -691,8 +874,8 @@ impl App {
 
     fn confirm_import(&self) {
         let ui = self.ui();
-        if self.syncing() {
-            show_error(&ui, "Wait for the sync to finish, then try again.");
+        if let Some(reason) = self.in_use() {
+            show_error(&ui, reason);
             return;
         }
         {
@@ -708,16 +891,7 @@ impl App {
                     if let Err(e) = cloud_sync::adopt_database(&st.conn, &mut st.cloud, &data_dir) {
                         st.cloud_error = Some(format!("{e:#}"));
                     }
-                    st.pending_import = None;
-                    // These point into the replaced database.
-                    st.learn = None;
-                    st.picker_txn = None;
-                    ui.set_learn_visible(false);
-                    ui.set_account_filter(0);
-                    ui.set_category_filter(0);
-                    st.load_settings(&ui);
-                    ui.set_import_pending(s(""));
-                    ui.set_backup_passphrase(s(""));
+                    st.forget_database(&ui);
                     if ui.get_panel() == "welcome" {
                         ui.set_panel(s("dash"));
                     }
@@ -751,8 +925,8 @@ impl App {
             return;
         }
         ui.set_confirm_reset(false);
-        if self.syncing() {
-            show_error(&ui, "Wait for the sync to finish, then try again.");
+        if let Some(reason) = self.in_use() {
+            show_error(&ui, reason);
             return;
         }
         let mut st = self.st.borrow_mut();
@@ -768,20 +942,11 @@ impl App {
             st.conn = db::open(&self.db_path)?;
             wiped
         })();
-        let this_month = first_of_month(Local::now().date_naive());
-        st.month = this_month;
-        st.txn_month = this_month;
-        st.learn = None;
-        st.pending_import = None;
-        st.picker_txn = None;
+        st.auto_attempt = None;
         ui.set_setup_token(s(""));
-        ui.set_backup_passphrase(s(""));
-        ui.set_import_pending(s(""));
-        ui.set_search(s(""));
-        ui.set_account_filter(0);
-        ui.set_category_filter(0);
-        ui.set_learn_visible(false);
-        st.load_settings(&ui);
+        ui.set_rule_pattern(s(""));
+        ui.set_category_name(s(""));
+        st.forget_database(&ui);
         st.refresh_all(&ui);
         match result {
             Ok(()) => {
@@ -831,8 +996,8 @@ impl App {
             categorize::display_name(&txn)
         )));
         ui.set_picker_query(s(""));
+        st.refresh_picker(&ui, "category");
         ui.set_dialog(s("category"));
-        st.refresh_picker(&ui);
     }
 
     fn open_icon_picker(&self) {
@@ -844,15 +1009,31 @@ impl App {
         st.icon_category = category.name.clone();
         ui.set_picker_title(s(format!("Icon for {}", st.icon_category)));
         ui.set_picker_query(s(""));
+        st.refresh_picker(&ui, "icon");
         ui.set_dialog(s("icon"));
-        st.refresh_picker(&ui);
     }
 
     fn refresh_picker(&self) {
-        self.st.borrow().refresh_picker(&self.ui());
+        let ui = self.ui();
+        self.st.borrow().refresh_picker(&ui, &ui.get_dialog());
     }
 
-    /// `index`: 0 is Uncategorized, else the category's place in the list plus one.
+    /// Up and Down in the picker, starting from the current value.
+    fn picker_move(&self, by: i32) {
+        let ui = self.ui();
+        let headers: Vec<bool> = ui.get_picker_rows().iter().map(|r| r.header).collect();
+        let place = |i: i32| usize::try_from(i).ok();
+        let from = place(ui.get_picker_highlight()).or(place(ui.get_picker_current()));
+        if let Some(row) = step_row(&headers, from, by) {
+            ui.set_picker_highlight(row as i32);
+        }
+    }
+
+    fn picker_closed(&self) {
+        self.st.borrow_mut().leave_picker(&self.ui());
+    }
+
+    /// `index`: 0 is Automatic, else the category's place in the list plus one.
     fn picker_choose(&self, index: i32) {
         let ui = self.ui();
         {
@@ -879,22 +1060,22 @@ impl App {
             let Some(txn_id) = st.picker_txn.take() else {
                 return;
             };
-            close_dialog(&ui);
             if let Err(e) = st.set_category(&ui, &txn_id, index) {
                 show_error(&ui, e);
             }
+            st.leave_picker(&ui);
         }
         self.schedule_cloud_sync();
     }
 
-    /// Enter in the search box: the first match, else a new category.
+    /// Enter: the highlighted row, else a new category. Nothing is highlighted until
+    /// something is typed or an arrow key is pressed.
     fn picker_accept(&self) {
         let ui = self.ui();
-        // Without a search the first row is "Uncategorized" or the default icon.
-        if ui.get_picker_query().trim().is_empty() {
-            return;
-        }
-        match ui.get_picker_rows().iter().find(|r| !r.header) {
+        let row = usize::try_from(ui.get_picker_highlight())
+            .ok()
+            .and_then(|i| ui.get_picker_rows().row_data(i));
+        match row {
             Some(row) => self.picker_choose(row.index),
             None if ui.get_picker_can_create() => self.picker_create(),
             None => {}
@@ -910,9 +1091,8 @@ impl App {
         }
         let index = {
             let mut st = self.st.borrow_mut();
-            if let Err(e) = db::add_category(&st.conn, &name, CategoryKind::Expense) {
-                close_dialog(&ui);
-                st.picker_txn = None;
+            if let Err(e) = db::create_category(&st.conn, &name, CategoryKind::Expense) {
+                st.leave_picker(&ui);
                 return show_error(&ui, e);
             }
             st.refresh_all(&ui);
@@ -922,6 +1102,86 @@ impl App {
                 .map_or(0, |p| p as i32 + 1)
         };
         self.picker_choose(index);
+    }
+
+    // Transaction details
+
+    fn open_details(&self, id: &str) {
+        let ui = self.ui();
+        let mut st = self.st.borrow_mut();
+        let note = match db::txn(&st.conn, id) {
+            // The field has one line. The line breaks stay unless the note is edited.
+            Ok(Some(t)) => one_line(&t.notes.unwrap_or_default()),
+            Ok(None) => return show_error(&ui, TXN_GONE),
+            Err(e) => return show_error(&ui, e),
+        };
+        ui.set_details_note(s(&note));
+        ui.set_details_note_saved(false);
+        ui.set_dialog_error(s(""));
+        st.details = Some(Details {
+            id: id.to_string(),
+            note,
+        });
+        st.show_offer(&ui);
+        match st.refresh_details(&ui) {
+            Ok(()) => ui.set_dialog(s("txn")),
+            Err(e) => {
+                st.details = None;
+                show_error(&ui, e);
+            }
+        }
+    }
+
+    /// Saves the note if it was edited. False if that failed, with the reason in the dialog.
+    fn save_note(&self) -> bool {
+        let ui = self.ui();
+        let mut st = self.st.borrow_mut();
+        let st = &mut *st;
+        let Some(details) = &mut st.details else {
+            return true;
+        };
+        let note = ui.get_details_note().trim().to_string();
+        if note != details.note.trim() {
+            match db::set_txn_note(&st.conn, &details.id, &note) {
+                Ok(true) => details.note = note,
+                Ok(false) => {
+                    st.close_gone(&ui);
+                    return false;
+                }
+                Err(e) => {
+                    ui.set_dialog_error(s(format!("could not save the note: {e:#}")));
+                    return false;
+                }
+            }
+            // The rows' note marks.
+            if let Err(e) = st
+                .refresh_txns(&ui)
+                .and_then(|()| st.refresh_dashboard(&ui))
+            {
+                show_error(&ui, e);
+            }
+        }
+        ui.set_dialog_error(s(""));
+        true
+    }
+
+    fn close_details(&self) {
+        let ui = self.ui();
+        // The second time, close without the note that can't be saved.
+        let failed = !ui.get_dialog_error().is_empty();
+        if self.save_note() || failed {
+            self.st.borrow_mut().details = None;
+            close_dialog(&ui);
+        }
+    }
+
+    fn details_pick_category(&self) {
+        let id = self.st.borrow().details.as_ref().map(|d| d.id.clone());
+        if let Some(id) = id
+            && self.save_note()
+        {
+            self.open_picker(&id);
+        }
     }
 
     // Sync between devices
@@ -1098,7 +1358,12 @@ impl App {
         let _ = slint::spawn_local(async move {
             let waiting = cancel.clone();
             let result = async move {
-                let flow = background(move || nextcloud::start_login(&server)).await?;
+                let flow = background(move || {
+                    // Before Nextcloud makes an app password that can't be saved.
+                    secrets::check()?;
+                    nextcloud::start_login(&server)
+                })
+                .await?;
                 if waiting.load(Ordering::SeqCst) {
                     return Ok(None);
                 }
@@ -1255,12 +1520,23 @@ impl State {
                 (c.name.clone(), s(crate::icons::label(&c.name, symbol)))
             })
             .collect();
-        if ui.get_dialog() == "category" || ui.get_dialog() == "icon" {
-            self.refresh_picker(ui);
+        self.category_labels.insert(
+            UNCATEGORIZED.into(),
+            // A mark, to line up with the others.
+            s(format!("\u{f128}  {UNCATEGORIZED}")),
+        );
+        self.refresh_dialog(ui)?;
+        // Counted again; dropped if a rule or a sync made it pointless.
+        if let Some((id, offer)) = self.learn.take()
+            && let Some(txn) = db::txn(&self.conn, &id)?
+        {
+            let offer = edits::rule_offer(&self.conn, &txn, offer.category_id)?;
+            self.learn = offer.map(|offer| (id, offer));
         }
+        self.show_offer(ui);
         let names = || self.categories.iter().map(|c| c.name.clone());
         ui.set_category_filter_names(strings(
-            ["All categories".to_string(), "Uncategorized".to_string()]
+            ["All categories".to_string(), UNCATEGORIZED.to_string()]
                 .into_iter()
                 .chain(names()),
         ));
@@ -1279,11 +1555,180 @@ impl State {
         if ui.get_category_filter() >= 2 {
             ui.set_category_filter(index_of(category_filter).map_or(0, |i| i + 2));
         }
+        self.show_picked_category(ui);
         self.refresh_bar(ui)?;
         self.refresh_dashboard(ui)?;
         self.refresh_accounts(ui)?;
         self.refresh_txns(ui)?;
-        self.refresh_rules(ui)
+        self.refresh_rules(ui)?;
+        self.data_version = self.read_data_version();
+        Ok(())
+    }
+
+    /// Changes when another connection writes to the database.
+    fn read_data_version(&self) -> i64 {
+        self.conn
+            .pragma_query_value(None, "data_version", |r| r.get(0))
+            .unwrap_or(self.data_version)
+    }
+
+    /// Drops everything that points into a database that was replaced or deleted.
+    fn forget_database(&mut self, ui: &AppWindow) {
+        self.month = first_of_month(self.today);
+        self.txn_month = self.month;
+        self.learn = None;
+        self.pending_import = None;
+        self.picker_txn = None;
+        self.details = None;
+        close_dialog(ui);
+        ui.set_import_pending(s(""));
+        ui.set_backup_passphrase(s(""));
+        ui.set_search(s(""));
+        ui.set_account_filter(0);
+        ui.set_category_filter(0);
+        self.load_settings(ui);
+    }
+
+    /// Place of a category in the list.
+    fn category_index(&self, id: i64) -> Option<usize> {
+        self.categories.iter().position(|c| c.id == id)
+    }
+
+    /// For the category chosen under Rules: whether it can be deleted. Another choice, or a
+    /// change to the list, needs a new confirmation.
+    fn show_picked_category(&self, ui: &AppWindow) {
+        let category = self.categories.get(ui.get_category_pick() as usize);
+        ui.set_category_custom(category.is_some_and(|c| !db::is_built_in_category(&c.name)));
+        ui.set_confirm_delete_category(false);
+    }
+
+    /// Brings an open dialog up to date. A sync can replace a pending transaction with the
+    /// posted one while its dialog is open; then the dialog closes.
+    fn refresh_dialog(&mut self, ui: &AppWindow) -> Result<()> {
+        let open = self.picker_txn.as_deref();
+        for id in open
+            .into_iter()
+            .chain(self.details.as_ref().map(|d| d.id.as_str()))
+        {
+            if db::txn(&self.conn, id)?.is_none() {
+                self.close_gone(ui);
+                return Ok(());
+            }
+        }
+        self.refresh_details(ui)?;
+        let dialog = ui.get_dialog();
+        if dialog == "category" || dialog == "icon" {
+            let row = |i: i32| ui.get_picker_rows().row_data(usize::try_from(i).ok()?);
+            let highlighted = row(ui.get_picker_highlight());
+            self.refresh_picker(ui, &dialog);
+            // Enter must still pick the row the arrow keys were on.
+            if let Some(old) = highlighted
+                && let Some(i) = ui
+                    .get_picker_rows()
+                    .iter()
+                    .position(|r| r.label == old.label)
+            {
+                ui.set_picker_highlight(i as i32);
+            }
+        }
+        Ok(())
+    }
+
+    /// Closes the dialogs of a transaction that no longer exists, keeping a note that was
+    /// being typed on screen.
+    fn close_gone(&mut self, ui: &AppWindow) {
+        let note = ui.get_details_note();
+        let unsaved =
+            (self.details.take()).is_some_and(|details| details.note.trim() != note.trim());
+        self.picker_txn = None;
+        close_dialog(ui);
+        if unsaved {
+            show_error(ui, format!("{TXN_GONE} Your note was not saved: {note}"));
+        } else {
+            show_error(ui, TXN_GONE);
+        }
+    }
+
+    fn refresh_details(&self, ui: &AppWindow) -> Result<()> {
+        let Some(details) = &self.details else {
+            return Ok(());
+        };
+        let t = db::txn(&self.conn, &details.id)?.context(TXN_GONE)?;
+        let account = db::account(&self.conn, &t.account_id)?;
+        let category = self.categories.iter().find(|c| Some(c.id) == t.category_id);
+        ui.set_details(TxnDetails {
+            name: s(categorize::display_name(&t)),
+            description: s(&t.name),
+            amount: s(format_money(t.amount_cents)),
+            inflow: t.amount_cents > 0 && !t.is_uncounted_transfer(),
+            date: s(t.date.format("%B %-d, %Y").to_string()),
+            account: s(account.as_ref().map(account_label).unwrap_or_default()),
+            bank: s(account.map(|a| a.institution).unwrap_or_default()),
+            status: s(if t.pending { "Pending" } else { "Posted" }),
+            transfer: s(if t.is_uncounted_transfer()
+                || t.is_transfer && category.is_some_and(|c| c.kind == CategoryKind::Transfer)
+            {
+                "Matched with an opposite amount in another of your accounts, so it isn't counted as spending or income."
+            } else if t.is_transfer {
+                "Matched with an opposite amount in another of your accounts, but its category was chosen, so it counts."
+            } else {
+                ""
+            }),
+            category: self.category_label(category.map_or(UNCATEGORIZED, |c| &c.name)),
+            uncategorized: category.is_none(),
+            set_by: s(match t.category_source {
+                CategorySource::User => "You",
+                CategorySource::Rule => "Your rule",
+                CategorySource::Default => "Automatic",
+                CategorySource::None => "—",
+            }),
+        });
+        Ok(())
+    }
+
+    /// After the category picker: back to the details it was opened from, if any.
+    fn leave_picker(&mut self, ui: &AppWindow) {
+        self.picker_txn = None;
+        if self.details.is_none() {
+            return close_dialog(ui);
+        }
+        match self.refresh_details(ui) {
+            Ok(()) => ui.set_dialog(s("txn")),
+            Err(e) => {
+                self.details = None;
+                close_dialog(ui);
+                show_error(ui, e);
+            }
+        }
+    }
+
+    /// Shows the rule offer, or drops it if its category is gone.
+    fn show_offer(&mut self, ui: &AppWindow) {
+        let category = (self.learn.as_ref())
+            .and_then(|(_, o)| self.category_index(o.category_id))
+            .map(|i| &self.categories[i].name);
+        if let (Some((txn, offer)), Some(category)) = (&self.learn, category) {
+            // Cut short, so the category always fits.
+            ui.set_learn_text(s(format!(
+                "Always: \"{}\" → {category}",
+                shorten(&offer.pattern, 28)
+            )));
+            ui.set_learn_count(s(format!(
+                "{} {}",
+                count(offer.others, "other transaction"),
+                if offer.others == 1 {
+                    "matches"
+                } else {
+                    "match"
+                }
+            )));
+            ui.set_details_offer(self.details.as_ref().is_some_and(|d| d.id == *txn));
+            ui.set_learn_visible(true);
+        } else {
+            self.learn = None;
+            ui.set_details_offer(false);
+            ui.set_learn_visible(false);
+        }
     }
 
     fn category_label(&self, name: &str) -> SharedString {
@@ -1313,16 +1758,24 @@ impl State {
         Ok(())
     }
 
+    /// Whether there is a later month to look at: up to the current one, and further only
+    /// for transactions with a later date.
+    fn can_go_past(&self, month: NaiveDate) -> Result<bool> {
+        Ok(month < first_of_month(self.today) || db::has_txns_after(&self.conn, month_end(month))?)
+    }
+
     fn refresh_dashboard(&self, ui: &AppWindow) -> Result<()> {
         let (from, to) = (self.month, month_end(self.month));
         ui.set_month_label(s(self.month.format("%B %Y").to_string()));
+        ui.set_month_can_next(self.can_go_past(self.month)?);
         let spend = db::spending_by_category(&self.conn, from, to)?;
         let max = spend.first().map_or(1, |c| c.spent_cents.max(1));
-        ui.set_spending(model(
+        ui.set_spending(updated(
+            ui.get_spending(),
             spend
                 .iter()
-                .take(12)
                 .map(|c| SpendRow {
+                    id: c.category_id.unwrap_or(0) as i32,
                     category: self.category_label(&c.name),
                     amount: s(format_money(c.spent_cents)),
                     fraction: c.spent_cents as f32 / max as f32,
@@ -1365,7 +1818,7 @@ impl State {
                 ..Default::default()
             }));
         }
-        ui.set_dash_accounts(model(rows));
+        ui.set_dash_accounts(updated(ui.get_dash_accounts(), rows));
         ui.set_net_worth(s(format_money(db::net_worth(&self.conn)?)));
         let recent = db::list_txns(
             &self.conn,
@@ -1374,24 +1827,25 @@ impl State {
                 ..Default::default()
             },
         )?;
-        ui.set_recent(model(
+        ui.set_recent(updated(
+            ui.get_recent(),
             recent.iter().map(|r| self.txn_row(r, true)).collect(),
         ));
         Ok(())
     }
 
     fn refresh_accounts(&mut self, ui: &AppWindow) -> Result<()> {
-        let items: HashMap<String, Item> = db::items(&self.conn)?
-            .into_iter()
-            .map(|i| (i.item_id.clone(), i))
-            .collect();
+        let items = db::items(&self.conn)?;
         let accounts = db::accounts(&self.conn)?;
         let mut rows = Vec::new();
         let mut last_group = None;
         for a in &accounts {
             let group = (&a.institution, &a.item_id);
             if last_group != Some(group) {
-                let (status, detail) = match a.item_id.as_ref().and_then(|id| items.get(id)) {
+                let item = items
+                    .iter()
+                    .find(|i| Some(&i.item_id) == a.item_id.as_ref());
+                let (status, detail) = match item {
                     Some(i) => {
                         let detail = match (&i.error, i.status.as_str()) {
                             (Some(e), status) if status != "ok" => e.clone(),
@@ -1428,7 +1882,7 @@ impl State {
             });
         }
         // Connections whose accounts haven't arrived yet.
-        for i in items.values() {
+        for i in &items {
             if !accounts
                 .iter()
                 .any(|a| a.item_id.as_deref() == Some(&i.item_id))
@@ -1443,18 +1897,21 @@ impl State {
                 });
             }
         }
-        ui.set_account_rows(model(rows));
+        ui.set_account_rows(updated(ui.get_account_rows(), rows));
+        self.refresh_net_worth(ui, &accounts)?;
         let filtered = self
             .filter_accounts
             .get(ui.get_account_filter() as usize)
             .cloned()
             .flatten();
+        // A hidden account's transactions aren't listed, so it would always look empty.
+        let visible = || accounts.iter().filter(|a| !a.hidden);
         self.filter_accounts = std::iter::once(None)
-            .chain(accounts.iter().map(|a| Some(a.id.clone())))
+            .chain(visible().map(|a| Some(a.id.clone())))
             .collect();
         ui.set_account_names(strings(
             std::iter::once("All accounts".to_string())
-                .chain(accounts.iter().map(institution_and_account)),
+                .chain(visible().map(institution_and_account)),
         ));
         let index = filtered
             .and_then(|id| {
@@ -1464,6 +1921,51 @@ impl State {
             })
             .unwrap_or(0);
         ui.set_account_filter(index as i32);
+        Ok(())
+    }
+
+    /// The chart reads every transaction, so it is filled only while its panel is open;
+    /// opening the panel refreshes it.
+    fn refresh_net_worth(&self, ui: &AppWindow, accounts: &[Account]) -> Result<()> {
+        if ui.get_panel() != "accts" {
+            return Ok(());
+        }
+        let range = ChartRange::ALL
+            .get(ui.get_net_range() as usize)
+            .copied()
+            .unwrap_or(ChartRange::YearToDate);
+        let series = reports::net_worth_series(
+            accounts,
+            &db::all_txns(&self.conn)?,
+            &db::balance_history(&self.conn)?,
+            range.start(self.today),
+            self.today,
+        );
+        let shape = reports::chart_shape(&series);
+        let (first, now) = (series[0].cents, series[series.len() - 1].cents);
+        // The points first: the chart looks them up as soon as it has a line.
+        ui.set_net_points(model(
+            series
+                .iter()
+                .zip(&shape.heights)
+                .map(|(p, height)| ChartPoint {
+                    date: s(p.date.format("%b %-d, %Y").to_string()),
+                    value: s(format_money(p.cents)),
+                    height: *height,
+                })
+                .collect(),
+        ));
+        ui.set_net_worth_chart(NetWorth {
+            value: s(format_money(now)),
+            change: s(if series.len() < 2 {
+                String::new()
+            } else {
+                reports::change_label(first, now).unwrap_or("No change".into())
+            }),
+            down: now < first,
+            line: s(shape.line),
+            area: s(shape.area),
+        });
         Ok(())
     }
 
@@ -1489,47 +1991,24 @@ impl State {
             limit: None,
         };
         let rows = db::list_txns(&self.conn, &filter)?;
-        let (mut income, mut spending) = (0, 0);
-        // As on the dashboard: a manual or rule category overrides the transfer flag, and
-        // the Transfers category never counts.
-        let transfer_category = |id: Option<i64>| {
-            self.categories
-                .iter()
-                .any(|c| Some(c.id) == id && c.kind == CategoryKind::Transfer)
-        };
-        let counted = |t: &&Txn| {
-            !transfer_category(t.category_id)
-                && (!t.is_transfer
-                    || (t.category_id.is_some()
-                        && matches!(
-                            t.category_source,
-                            CategorySource::User | CategorySource::Rule
-                        )))
-        };
-        for t in rows.iter().map(|r| &r.txn).filter(counted) {
-            if t.amount_cents > 0 {
-                income += t.amount_cents;
-            } else {
-                spending -= t.amount_cents;
-            }
-        }
+        let kinds = self.categories.iter().map(|c| (c.id, c.kind)).collect();
+        let sum = reports::totals(rows.iter().map(|r| &r.txn), &kinds);
         let uncategorized = rows.iter().filter(|r| r.txn.category_id.is_none()).count();
         ui.set_txn_month_label(s(if all_time {
-            "all dates".to_string()
+            "All dates".to_string()
         } else {
             self.txn_month.format("%B %Y").to_string()
         }));
+        ui.set_txn_all_dates(all_time);
+        ui.set_txn_month_can_next(self.can_go_past(self.txn_month)?);
         ui.set_txn_footer(s(format!(
-            "{} transactions · income {} · spending {} · {uncategorized} uncategorized · transfers excluded from totals",
-            rows.len(),
-            format_money(income),
-            format_money(spending),
+            "{} · income {} · spending {} · {uncategorized} uncategorized · transfers excluded from totals",
+            count(rows.len(), "transaction"),
+            format_money(sum.income),
+            format_money(sum.spending),
         )));
-        self.txn_model.set_vec(
-            rows.iter()
-                .map(|r| self.txn_row(r, false))
-                .collect::<Vec<_>>(),
-        );
+        let rows = rows.iter().map(|r| self.txn_row(r, false)).collect();
+        update_rows(&self.txn_model, rows);
         Ok(())
     }
 
@@ -1539,6 +2018,9 @@ impl State {
             .iter()
             .map(|c| (c.id, c.name.as_str()))
             .collect();
+        let accounts = db::accounts(&self.conn)?;
+        // A new rule can take a deleted one's id, so it needs its own confirmation.
+        ui.set_confirm_rule(-1);
         let rows = db::rules(&self.conn)?
             .iter()
             .map(|r| {
@@ -1546,8 +2028,16 @@ impl State {
                 if r.field != RuleField::Any {
                     d = format!("{} {d}", r.field.as_str());
                 }
-                if let Some(acc) = &r.account_id {
-                    d += &format!(" in {acc}");
+                if let Some(id) = &r.account_id {
+                    let account = accounts.iter().find(|a| a.id == *id);
+                    let name = account.map_or(id.clone(), institution_and_account);
+                    d += &format!(" in {name}");
+                }
+                if let Some(min) = r.min_cents {
+                    d += &format!(" from {}", format_money(min));
+                }
+                if let Some(max) = r.max_cents {
+                    d += &format!(" up to {}", format_money(max));
                 }
                 RuleRow {
                     id: r.id as i32,
@@ -1557,12 +2047,21 @@ impl State {
                 }
             })
             .collect();
-        ui.set_rules(model(rows));
+        ui.set_rules(updated(ui.get_rules(), rows));
         Ok(())
     }
 
     fn load_settings(&self, ui: &AppWindow) {
         ui.set_data_dir(s(self.data_dir.display().to_string()));
+        self.show_interval(ui);
+        match secrets::get(secrets::SIMPLEFIN_ACCESS_URL) {
+            Ok(v) => ui.set_sfin_connected(v.is_some()),
+            Err(e) => show_error(ui, e),
+        }
+        self.show_cloud(ui);
+    }
+
+    fn show_interval(&self, ui: &AppWindow) {
         let hours: Option<i64> = db::meta_get(&self.conn, META_INTERVAL)
             .ok()
             .flatten()
@@ -1572,17 +2071,24 @@ impl State {
             .position(|h| Some(*h) == hours)
             .unwrap_or(DEFAULT_INTERVAL);
         ui.set_interval_index(index as i32);
-        match secrets::get(secrets::SIMPLEFIN_ACCESS_URL) {
-            Ok(v) => ui.set_sfin_connected(v.is_some()),
-            Err(e) => show_error(ui, e),
-        }
-        self.show_cloud(ui);
     }
 
-    /// Category picker rows for the search text: Uncategorized, then matches by kind.
-    fn refresh_picker(&self, ui: &AppWindow) {
+    /// Fills the picker with `rows`. Enter picks the first match of a search.
+    fn show_picker_rows(&self, ui: &AppWindow, rows: Vec<PickRow>) {
+        let place = |i: Option<usize>| i.map_or(-1, |i| i as i32);
+        let searching = !ui.get_picker_query().trim().is_empty();
+        ui.set_picker_current(place(rows.iter().position(|r| r.selected)));
+        ui.set_picker_highlight(place(
+            rows.iter().position(|r| !r.header).filter(|_| searching),
+        ));
+        ui.set_picker_rows(model(rows));
+    }
+
+    /// Rows of the category or icon picker for the search text. Categories are Automatic,
+    /// then the matches by kind.
+    fn refresh_picker(&self, ui: &AppWindow, dialog: &str) {
         let query = ui.get_picker_query().trim().to_lowercase();
-        if ui.get_dialog() == "icon" {
+        if dialog == "icon" {
             let current = self.icons.get(&self.icon_category).map(String::as_str);
             let mut rows = Vec::new();
             if query.is_empty() {
@@ -1610,8 +2116,7 @@ impl State {
                     }),
             );
             ui.set_picker_can_create(false);
-            ui.set_picker_rows(model(rows));
-            return;
+            return self.show_picker_rows(ui, rows);
         }
         let current = self
             .picker_txn
@@ -1622,9 +2127,9 @@ impl State {
         if query.is_empty() {
             rows.push(PickRow {
                 index: 0,
-                label: s("Uncategorized"),
+                label: s("\u{f013}  Automatic"),
                 header: false,
-                selected: current.is_none(),
+                selected: false,
             });
         }
         let sections = [
@@ -1656,7 +2161,7 @@ impl State {
             .iter()
             .any(|c| c.name.to_lowercase() == query);
         ui.set_picker_can_create(!query.is_empty() && !exists);
-        ui.set_picker_rows(model(rows));
+        self.show_picker_rows(ui, rows);
     }
 
     fn sync_options(&self) -> Vec<(SyncMode, String)> {
@@ -1746,39 +2251,24 @@ impl State {
         self.cloud_again = false;
     }
 
-    /// Manual category; offers it as a rule.
+    /// Sets a category by hand and offers it as a rule. `index` 0 is Automatic: clears the
+    /// choice, so the rules decide again.
     fn set_category(&mut self, ui: &AppWindow, txn_id: &str, index: i32) -> Result<()> {
-        let cat = (index > 0)
-            .then(|| self.categories.get(index as usize - 1).cloned())
-            .flatten();
-        db::set_txn_category(
-            &self.conn,
-            txn_id,
-            cat.as_ref().map(|c| c.id),
-            CategorySource::User,
-        )?;
-        let t = db::txn(&self.conn, txn_id)?.context("transaction not found")?;
+        let txn = db::txn(&self.conn, txn_id)?.context(TXN_GONE)?;
         self.learn = None;
-        ui.set_learn_visible(false);
-        if let Some(c) = &cat {
-            let pattern = categorize::learn_pattern(&t);
-            if !pattern.is_empty() {
-                ui.set_learn_text(s(format!("Always: \"{pattern}\" → {}", c.name)));
-                ui.set_learn_visible(true);
-                self.learn = Some((pattern, c.id));
-            }
+        if index == 0 {
+            edits::clear_category(&self.conn, txn_id)?;
+        } else {
+            let category = self
+                .categories
+                .get(index as usize - 1)
+                .context("category not found")?;
+            let id = category.id;
+            db::set_txn_category(&self.conn, txn_id, Some(id), CategorySource::User)?;
+            self.learn = edits::rule_offer(&self.conn, &txn, id)?.map(|o| (txn.id, o));
         }
-        // In place, so the list keeps its scroll position.
-        for i in 0..self.txn_model.row_count() {
-            if let Some(mut row) = self.txn_model.row_data(i)
-                && row.id == txn_id
-            {
-                row.uncategorized = cat.is_none();
-                row.category =
-                    self.category_label(cat.as_ref().map_or("Uncategorized", |c| c.name.as_str()));
-                self.txn_model.set_row_data(i, row);
-            }
-        }
+        self.show_offer(ui);
+        self.refresh_txns(ui)?;
         self.refresh_dashboard(ui)
     }
 
@@ -1792,12 +2282,13 @@ impl State {
                 .to_string()),
             name: s(categorize::display_name(t)),
             account: s(&r.account_label),
-            category: self.category_label(r.category_name.as_deref().unwrap_or("Uncategorized")),
+            category: self.category_label(r.category_name.as_deref().unwrap_or(UNCATEGORIZED)),
             uncategorized: t.category_id.is_none(),
             amount: s(format_money(t.amount_cents)),
             inflow: t.amount_cents > 0,
             pending: t.pending,
-            transfer: t.is_transfer,
+            transfer: t.is_uncounted_transfer(),
+            note: t.notes.is_some(),
         }
     }
 }
@@ -1846,6 +2337,15 @@ fn add_months(d: NaiveDate, n: i32) -> NaiveDate {
     NaiveDate::from_ymd_opt(total.div_euclid(12), total.rem_euclid(12) as u32 + 1, 1).unwrap()
 }
 
+/// `month` moved by `n`; 0 is the current month.
+fn shifted(month: NaiveDate, n: i32) -> NaiveDate {
+    if n == 0 {
+        first_of_month(Local::now().date_naive())
+    } else {
+        add_months(month, n)
+    }
+}
+
 fn month_end(d: NaiveDate) -> NaiveDate {
     add_months(d, 1) - Duration::days(1)
 }
@@ -1871,6 +2371,31 @@ fn model<T: Clone + 'static>(v: Vec<T>) -> ModelRc<T> {
     ModelRc::new(VecModel::from(v))
 }
 
+/// `current` with these rows, or a new model if it has no list yet.
+fn updated<T: Clone + PartialEq + 'static>(current: ModelRc<T>, rows: Vec<T>) -> ModelRc<T> {
+    match current.as_any().downcast_ref::<VecModel<T>>() {
+        Some(list) => update_rows(list, rows),
+        None => return model(rows),
+    }
+    current
+}
+
+/// Changes only the rows that differ. Replacing all of them would rebuild the row whose
+/// button has the keyboard focus, and without a focus no shortcut works.
+fn update_rows<T: Clone + PartialEq + 'static>(list: &VecModel<T>, mut rows: Vec<T>) {
+    let shared = list.row_count().min(rows.len());
+    let added = rows.split_off(shared);
+    for (i, row) in rows.into_iter().enumerate() {
+        if list.row_data(i).as_ref() != Some(&row) {
+            list.set_row_data(i, row);
+        }
+    }
+    while list.row_count() > shared {
+        list.remove(list.row_count() - 1);
+    }
+    list.extend(added);
+}
+
 fn strings(v: impl IntoIterator<Item = String>) -> ModelRc<SharedString> {
     model(v.into_iter().map(SharedString::from).collect())
 }
@@ -1893,14 +2418,83 @@ fn institution_and_account(a: &Account) -> String {
     }
 }
 
-fn show_error(ui: &AppWindow, e: impl Display) {
-    ui.set_message(s(format!("{e:#}")));
-    ui.set_message_error(true);
+fn one_line(text: &str) -> String {
+    text.lines().map(str::trim).collect::<Vec<_>>().join(" ")
 }
 
+fn shorten(text: &str, chars: usize) -> String {
+    if text.chars().count() <= chars {
+        return text.to_string();
+    }
+    let start: String = text.chars().take(chars - 1).collect();
+    format!("{}…", start.trim_end())
+}
+
+/// "1 transaction", "2 transactions".
+fn count(n: impl TryInto<i64>, noun: &str) -> String {
+    let n = n.try_into().unwrap_or(i64::MAX);
+    format!("{n} {noun}{}", if n == 1 { "" } else { "s" })
+}
+
+fn delete_warning(name: &str, txns: i64, rules: i64) -> String {
+    if txns == 0 && rules == 0 {
+        return format!("Delete \"{name}\"? No transactions or rules use it.");
+    }
+    let mut parts = Vec::new();
+    if rules > 0 {
+        parts.push(format!("deletes {}", count(rules, "rule")));
+    }
+    if txns > 0 {
+        parts.push(format!("categorizes {} again", count(txns, "transaction")));
+    }
+    format!("Deleting \"{name}\" also {}.", parts.join(" and "))
+}
+
+/// The next row up or down that can be picked, past headers. Stays put at the ends.
+fn step_row(headers: &[bool], from: Option<usize>, by: i32) -> Option<usize> {
+    let rows = 0..headers.len();
+    let pickable = |i: &usize| !headers[*i];
+    match from {
+        None => rows.clone().find(pickable),
+        Some(i) if by > 0 => rows.skip(i + 1).find(pickable).or(from),
+        Some(i) => rows.take(i).rev().find(pickable).or(from),
+    }
+}
+
+thread_local! {
+    /// Clears a message that needs no answer.
+    static MESSAGE_TIMER: slint::Timer = slint::Timer::default();
+}
+
+/// Stays until it is dismissed or replaced.
+fn show_error(ui: &AppWindow, e: impl Display) {
+    show_message(ui, &format!("{e:#}"), true);
+}
+
+/// Goes away by itself, later for a longer text.
 fn show_info(ui: &AppWindow, msg: impl AsRef<str>) {
+    let msg = msg.as_ref();
+    show_message(ui, msg, false);
+    let time = std::time::Duration::from_millis(4000 + 40 * msg.chars().count() as u64);
+    let ui = ui.as_weak();
+    MESSAGE_TIMER.with(|timer| {
+        timer.start(slint::TimerMode::SingleShot, time, move || {
+            if let Some(ui) = ui.upgrade() {
+                ui.set_message(s(""));
+            }
+        });
+    });
+}
+
+/// Stays while the work runs; its result replaces it.
+fn show_progress(ui: &AppWindow, msg: impl AsRef<str>) {
+    show_message(ui, msg.as_ref(), false);
+}
+
+fn show_message(ui: &AppWindow, msg: &str, error: bool) {
+    MESSAGE_TIMER.with(slint::Timer::stop);
+    ui.set_message_error(error);
     ui.set_message(s(msg));
-    ui.set_message_error(false);
 }
 
 fn close_dialog(ui: &AppWindow) {
@@ -1954,4 +2548,89 @@ fn export_csv(conn: &Connection, path: &Path) -> Result<usize> {
     }
     w.flush()?;
     Ok(rows.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arrow_keys_skip_headers_and_stop_at_the_ends() {
+        // Automatic, "Spending", two categories, "Income", one category.
+        let headers = [false, true, false, false, true, false];
+        assert_eq!(step_row(&headers, None, 1), Some(0));
+        assert_eq!(step_row(&headers, None, -1), Some(0));
+        assert_eq!(step_row(&headers, Some(0), 1), Some(2));
+        assert_eq!(step_row(&headers, Some(3), 1), Some(5));
+        assert_eq!(step_row(&headers, Some(5), 1), Some(5));
+        assert_eq!(step_row(&headers, Some(5), -1), Some(3));
+        assert_eq!(step_row(&headers, Some(2), -1), Some(0));
+        assert_eq!(step_row(&headers, Some(0), -1), Some(0));
+        // A search with matches starts under a header.
+        assert_eq!(step_row(&[true, false], Some(1), -1), Some(1));
+        assert_eq!(step_row(&[], None, 1), None);
+        assert_eq!(step_row(&[true], None, 1), None);
+    }
+
+    #[test]
+    fn counts_and_delete_warnings_read_right() {
+        assert_eq!(count(1, "rule"), "1 rule");
+        assert_eq!(count(0usize, "rule"), "0 rules");
+        assert_eq!(
+            delete_warning("Coffee", 28, 1),
+            "Deleting \"Coffee\" also deletes 1 rule and categorizes 28 transactions again."
+        );
+        assert_eq!(
+            delete_warning("Coffee", 1, 0),
+            "Deleting \"Coffee\" also categorizes 1 transaction again."
+        );
+        assert_eq!(
+            delete_warning("Coffee", 0, 0),
+            "Delete \"Coffee\"? No transactions or rules use it."
+        );
+    }
+
+    #[test]
+    fn a_refresh_changes_only_the_rows_that_differ() {
+        for (old, new) in [
+            (vec![1, 2, 3], vec![1, 5, 3]),
+            (vec![1, 2, 3], vec![4]),
+            (vec![1], vec![1, 2, 3]),
+            (vec![], vec![1]),
+            (vec![1, 2], vec![]),
+        ] {
+            let current = model(old);
+            let after = updated(current.clone(), new.clone());
+            assert_eq!(after.iter().collect::<Vec<_>>(), new);
+            assert!(after == current);
+        }
+        // A property nothing was set to has no list.
+        let first = updated(ModelRc::default(), vec![1, 2]);
+        assert_eq!(first.iter().collect::<Vec<_>>(), [1, 2]);
+    }
+
+    #[test]
+    fn long_patterns_are_cut() {
+        assert_eq!(shorten("CAFÉ", 4), "CAFÉ");
+        assert_eq!(shorten("CAFÉ ZORBLAX", 7), "CAFÉ Z…");
+        assert_eq!(shorten("CAFÉ ZORBLAX", 6), "CAFÉ…");
+    }
+
+    #[test]
+    fn notes_show_on_one_line() {
+        assert_eq!(one_line("for Dad\r\n keep it\n"), "for Dad keep it");
+        assert_eq!(one_line(""), "");
+    }
+
+    #[test]
+    fn months_shift_and_return() {
+        let d = |s: &str| s.parse::<NaiveDate>().unwrap();
+        assert_eq!(shifted(d("2026-01-01"), -1), d("2025-12-01"));
+        assert_eq!(shifted(d("2026-12-01"), 1), d("2027-01-01"));
+        assert_eq!(
+            shifted(d("2001-01-01"), 0),
+            first_of_month(Local::now().date_naive())
+        );
+        assert_eq!(month_end(d("2028-02-01")), d("2028-02-29"));
+    }
 }

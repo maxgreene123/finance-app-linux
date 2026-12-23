@@ -2,14 +2,18 @@
 //! XML (OFX 2.x). Only statement transactions and the ledger balance are read.
 
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use chrono::NaiveDate;
-use regex::Regex;
+use regex::{Captures, Regex};
 
+use super::parse_amount;
 use crate::model::{Cents, parse_money};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct OfxTxn {
+    /// Place among the rows of the file.
+    pub row: usize,
     pub fitid: String,
     pub date: NaiveDate,
     pub amount_cents: Cents,
@@ -47,12 +51,33 @@ struct Partial {
 
 /// One statement per account block. Rows outside any block form their own.
 pub fn parse(text: &str) -> Vec<OfxStatement> {
+    read(text, decode, parse_amount)
+}
+
+/// The statements as Finance 0.3.1 read them. The ids of stored rows go by that.
+pub fn parse_as_0_3_1(text: &str) -> Vec<OfxStatement> {
+    let decode = |s: &str| {
+        s.replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&apos;", "'")
+            .replace("&quot;", "\"")
+    };
+    read(text, decode, parse_money)
+}
+
+fn read(
+    text: &str,
+    decode: fn(&str) -> String,
+    parse_amount: fn(&str) -> Option<Cents>,
+) -> Vec<OfxStatement> {
     let tag = Regex::new(r"<(/?)([A-Za-z0-9.]+)>([^<]*)").unwrap();
     let mut statements: Vec<OfxStatement> = Vec::new();
     let mut org: Option<String> = None;
     let mut cur: Option<Partial> = None;
     let mut in_ledger = false;
     let mut repeats: HashMap<String, usize> = HashMap::new();
+    let mut row = 0;
 
     for cap in tag.captures_iter(text) {
         let closing = &cap[1] == "/";
@@ -62,6 +87,7 @@ pub fn parse(text: &str) -> Vec<OfxStatement> {
         match (closing, name.as_str()) {
             (false, "STMTTRN") => cur = Some(Partial::default()),
             (true, "STMTTRN") => {
+                row += 1;
                 if let Some(Partial {
                     fitid,
                     date: Some(date),
@@ -78,6 +104,7 @@ pub fn parse(text: &str) -> Vec<OfxStatement> {
                         if *n == 1 { key } else { format!("{key}:{n}") }
                     });
                     current(&mut statements).txns.push(OfxTxn {
+                        row,
                         fitid,
                         date,
                         amount_cents: amount,
@@ -101,7 +128,7 @@ pub fn parse(text: &str) -> Vec<OfxStatement> {
                     match field {
                         "FITID" => t.fitid = Some(v),
                         "DTPOSTED" => t.date = parse_date(&v),
-                        "TRNAMT" => t.amount = parse_money(&v),
+                        "TRNAMT" => t.amount = parse_amount(&v),
                         "NAME" | "PAYEE" => t.name = Some(v),
                         "MEMO" => t.memo = Some(v),
                         _ => {}
@@ -109,7 +136,7 @@ pub fn parse(text: &str) -> Vec<OfxStatement> {
                 } else if in_ledger {
                     let balance = &mut current(&mut statements).balance;
                     match field {
-                        "BALAMT" => *balance = parse_money(&v).map(|a| (a, None)),
+                        "BALAMT" => *balance = parse_amount(&v).map(|a| (a, None)),
                         "DTASOF" => {
                             if let Some((_, date)) = balance {
                                 *date = parse_date(&v);
@@ -143,11 +170,22 @@ fn current(statements: &mut Vec<OfxStatement>) -> &mut OfxStatement {
 }
 
 fn decode(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
+    static NUMERIC: OnceLock<Regex> = OnceLock::new();
+    let numeric = NUMERIC.get_or_init(|| Regex::new(r"&#(?:x([0-9A-Fa-f]+)|([0-9]+));").unwrap());
+    let s = numeric.replace_all(s, |c: &Captures| {
+        let code = match (c.get(1), c.get(2)) {
+            (Some(hex), _) => u32::from_str_radix(hex.as_str(), 16).ok(),
+            (_, dec) => dec.and_then(|d| d.as_str().parse().ok()),
+        };
+        let ch = code.and_then(char::from_u32).filter(|c| !c.is_control());
+        ch.map_or_else(|| c[0].to_string(), String::from)
+    });
+    // "&amp;" last, so "&amp;lt;" stays the text "&lt;".
+    s.replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&apos;", "'")
         .replace("&quot;", "\"")
+        .replace("&amp;", "&")
 }
 
 #[cfg(test)]
@@ -170,6 +208,7 @@ mod tests {
         assert_eq!(
             st.txns[0],
             OfxTxn {
+                row: 1,
                 fitid: "320263190001".into(),
                 date: NaiveDate::from_ymd_opt(2026, 11, 15).unwrap(),
                 amount_cents: -5421,
@@ -207,5 +246,18 @@ mod tests {
         assert!(looks_like_ofx(
             &("<OFX>".to_string() + &"a".repeat(1994) + "é")
         ));
+    }
+
+    #[test]
+    fn decodes_character_references() {
+        for (text, name) in [
+            ("MCDONALD&#39;S", "MCDONALD'S"),
+            ("MCDONALD&#x27;S", "MCDONALD'S"),
+            ("A&amp;#39;B", "A&#39;B"),
+            ("A&amp;lt;B", "A&lt;B"),
+            ("AT&T &#; &#0;", "AT&T &#; &#0;"),
+        ] {
+            assert_eq!(decode(text), name);
+        }
     }
 }

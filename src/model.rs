@@ -172,6 +172,27 @@ pub struct Txn {
     pub source: String,
 }
 
+impl Txn {
+    /// A transfer left out of spending and income. One put in a category by hand or by
+    /// rule counts like any other transaction.
+    pub fn is_uncounted_transfer(&self) -> bool {
+        self.is_transfer
+            && !(self.category_id.is_some()
+                && matches!(
+                    self.category_source,
+                    CategorySource::User | CategorySource::Rule
+                ))
+    }
+}
+
+/// An account's balance at the end of a day it was synced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BalancePoint {
+    pub account_id: String,
+    pub date: NaiveDate,
+    pub cents: Cents,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuleField {
     Any,

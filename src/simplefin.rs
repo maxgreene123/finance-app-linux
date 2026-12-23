@@ -8,10 +8,11 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use base64::Engine;
 use reqwest::Url;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 use crate::model::{Cents, parse_money};
+use crate::nextcloud::percent_decode;
 use crate::secrets;
 
 /// The Bridge hard-caps requests at 90 days and warns above 45. A request
@@ -28,9 +29,9 @@ pub struct Org {
 
 impl Org {
     pub fn display_name(&self) -> String {
-        self.name
-            .clone()
-            .or_else(|| self.domain.clone())
+        let given = |s: &Option<String>| s.clone().filter(|s| !s.trim().is_empty());
+        given(&self.name)
+            .or_else(|| given(&self.domain))
             .unwrap_or_else(|| "Bank".to_string())
     }
 
@@ -42,19 +43,30 @@ impl Org {
     }
 }
 
+/// Null reads as missing: one null field must not fail every bank's sync.
+fn or_default<'de, D: Deserializer<'de>, T: Default + Deserialize<'de>>(
+    d: D,
+) -> Result<T, D::Error> {
+    Ok(Option::deserialize(d)?.unwrap_or_default())
+}
+
+fn no_transactions() -> Option<Vec<STxn>> {
+    Some(Vec::new())
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct STxn {
     pub id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub posted: i64,
     pub amount: Value,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub description: String,
     #[serde(default)]
     pub payee: Option<String>,
     #[serde(default)]
     pub memo: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub pending: bool,
     #[serde(default)]
     pub transacted_at: Option<i64>,
@@ -64,7 +76,7 @@ pub struct STxn {
 pub struct SAccount {
     pub id: String,
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub org: Org,
     pub currency: Option<String>,
     pub balance: Value,
@@ -72,18 +84,19 @@ pub struct SAccount {
     pub available_balance: Option<Value>,
     #[serde(rename = "balance-date")]
     pub balance_date: Option<i64>,
-    #[serde(default)]
-    pub transactions: Vec<STxn>,
+    /// `None` if the bank sent null: nothing is known, not that there are none.
+    #[serde(default = "no_transactions")]
+    pub transactions: Option<Vec<STxn>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct AccountSet {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub errors: Vec<Value>,
     /// Newer Bridge versions send structured errors here.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub errlist: Vec<Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub accounts: Vec<SAccount>,
 }
 
@@ -196,8 +209,9 @@ impl Bridge {
         if url.scheme() != "https" {
             bail!("SimpleFIN access URL must use HTTPS");
         }
-        let user = url.username().to_string();
-        let pass = url.password().unwrap_or_default().to_string();
+        // The URL holds them percent-encoded, even "=", which it encodes itself.
+        let user = percent_decode(url.username());
+        let pass = percent_decode(url.password().unwrap_or_default());
         if user.is_empty() {
             bail!("SimpleFIN access URL has no credentials");
         }
@@ -284,6 +298,32 @@ mod tests {
         assert_eq!(
             set.messages(),
             vec!["Connection to Discover may need attention".to_string()]
+        );
+    }
+
+    #[test]
+    fn access_url_credentials_are_decoded() {
+        // The URL parser escapes "=" itself.
+        let b = Bridge::from_access_url("https://me%40home:a%2Fb+c==@example.com/x").unwrap();
+        assert_eq!((b.user.as_str(), b.pass.as_str()), ("me@home", "a/b+c=="));
+    }
+
+    #[test]
+    fn null_fields_read_as_missing() {
+        let set: AccountSet = serde_json::from_str(
+            r#"{"errors": null, "accounts": [
+                {"id": "A", "name": "Checking", "org": null, "balance": "1.00", "transactions": null},
+                {"id": "B", "name": "Card", "balance": "1.00", "transactions": [
+                    {"id": "T", "posted": null, "amount": "-1.00", "description": null, "pending": null}
+                ]}
+            ]}"#,
+        )
+        .unwrap();
+        assert!(set.errlist.is_empty() && set.accounts[0].transactions.is_none());
+        let t = &set.accounts[1].transactions.as_ref().unwrap()[0];
+        assert_eq!(
+            (t.posted, t.description.as_str(), t.pending),
+            (0, "", false)
         );
     }
 }

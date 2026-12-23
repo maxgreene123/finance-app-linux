@@ -11,6 +11,8 @@ export struct AccountRow {
 }
 
 export struct SpendRow {
+    // Category id; 0 is uncategorized.
+    id: int,
     category: string,
     amount: string,
     fraction: float,
@@ -27,6 +29,39 @@ export struct TxnRow {
     inflow: bool,
     pending: bool,
     transfer: bool,
+    note: bool,
+}
+
+export struct TxnDetails {
+    name: string,
+    // The bank's own text.
+    description: string,
+    amount: string,
+    inflow: bool,
+    date: string,
+    account: string,
+    bank: string,
+    status: string,
+    transfer: string,
+    category: string,
+    uncategorized: bool,
+    set-by: string,
+}
+
+// One day of the net worth chart. `height` is a fraction of the plot, 0 at the top.
+export struct ChartPoint {
+    date: string,
+    value: string,
+    height: float,
+}
+
+export struct NetWorth {
+    value: string,
+    change: string,
+    down: bool,
+    // SVG paths in a 1 by 1 box; empty without enough history.
+    line: string,
+    area: string,
 }
 
 export struct PickRow {
