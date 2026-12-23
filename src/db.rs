@@ -93,6 +93,8 @@ pub fn open(path: &Path) -> Result<Connection> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    // Before opening too: SQLite opens a read-only file without an error, then can't save.
+    restrict_permissions(path);
     let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
     restrict_permissions(path);
     configure(&conn)?;
@@ -899,6 +901,21 @@ mod tests {
             notes: None,
             source: "test".into(),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_only_file_can_be_changed_after_opening() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("finance.db");
+        drop(open(&path).unwrap());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        meta_set(&open(&path).unwrap(), "a", "1").unwrap();
+        assert_eq!(
+            meta_get(&open(&path).unwrap(), "a").unwrap().as_deref(),
+            Some("1")
+        );
     }
 
     #[test]
